@@ -100,3 +100,9 @@ and rules) is `src/services/mock/server.ts`.
 - A repeated `clientRequestId` returns the record the first call created, so double submits are harmless.
 - Doctors cannot touch inventory, sales, invoices, or change purchase requests (403), and their
   record never contains patient details.
+
+## Deploy on Vercel
+
+Vercel → New Project → this repo, Root Directory `frontend`, Framework "Vite" (build `npm run build`,
+output `dist`). Environment variable `VITE_API_URL` = the backend's address with `/api/`, e.g.
+`https://pms-backend.vercel.app/api/`. Redeploy after changing it: Vite reads it at build time.

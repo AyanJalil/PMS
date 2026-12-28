@@ -1,3 +1,4 @@
+const path = require("path");
 const swaggerJsdoc = require("swagger-jsdoc");
 const swaggerUi = require("swagger-ui-express");
 
@@ -17,6 +18,6 @@ const swaggerDefinition = {
   },
 };
 
-const specs = swaggerJsdoc({ swaggerDefinition, apis: ["./routes/*.js"] });
+const specs = swaggerJsdoc({ swaggerDefinition, apis: [path.join(__dirname, "routes", "*.js").replace(/\\/g, "/")] });
 
 module.exports = { swaggerUi, specs };

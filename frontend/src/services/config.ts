@@ -3,8 +3,9 @@ import { mockRequest } from './mock/server';
 import { removeToken } from '../utils/common';
 import type { ApiResponse } from '../types';
 
-export const api = 'http://localhost:3000/api/';
-// export const api = 'https://staging-backend.example.com/api/';
+// The API address. Set VITE_API_URL (e.g. in Vercel) to the deployed
+// backend, like https://pms-backend.vercel.app/api/. Local default below.
+export const api = (import.meta.env.VITE_API_URL || 'http://localhost:3000/api/').replace(/\/?$/, '/');
 
 // false: talk to the real API in ../backend (run it first, see its README).
 // true: every request is answered by services/mock in the browser

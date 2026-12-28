@@ -91,3 +91,17 @@ each line and sale. Sales made before costs were recorded get the batch's curren
 
 New users: there is no public sign-up. An admin adds doctors, pharmacists and other admins on the
 **User Management** screen (`/api/users`).
+
+## Deploy on Vercel (with MongoDB Atlas)
+
+`api/index.js` runs the whole API as one Vercel function; `vercel.json` sends every path to it.
+
+1. MongoDB Atlas: create a free cluster, a database user, and allow `0.0.0.0/0` under Network Access
+   (Vercel has no fixed IPs). Copy the connection string and add the database name:
+   `mongodb+srv://USER:PASS@cluster0.xxxxx.mongodb.net/pharmacy?retryWrites=true&w=majority`
+2. Seed it once from your machine: set `MONGODB_URI` in `.env` to that string and run `npm run seed`.
+3. Vercel → New Project → this repo, Root Directory `backend`, Framework "Other". Environment variables:
+   `MONGODB_URI`, `JWT_SECRET` (long random string), `NODE_ENV=production`, `APP_TZ=Asia/Karachi`,
+   `CORS_ORIGINS` (the frontend's Vercel URL, e.g. `https://pms-frontend.vercel.app`),
+   `MONGOMS_DISABLE_POSTINSTALL=1` (skips the local test database download).
+4. Check `https://<backend>.vercel.app/health` returns `{"status":"ok"}`.
