@@ -22,4 +22,16 @@ async function connectDb(uri = appConfig.mongoUri) {
 
 const hasTransactions = () => supportsTransactions;
 
-module.exports = { connectDb, hasTransactions };
+// Serverless hosts (Vercel) start the app without calling connectDb first:
+// connect on the first request and reuse it. A failed attempt is retried.
+let pending = null;
+function ensureDb() {
+  if (mongoose.connection.readyState === 1) return Promise.resolve();
+  pending = pending ?? connectDb().catch((err) => {
+    pending = null;
+    throw err;
+  });
+  return pending;
+}
+
+module.exports = { connectDb, ensureDb, hasTransactions };

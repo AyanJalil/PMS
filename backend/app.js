@@ -7,7 +7,7 @@ process.env.TZ = process.env.APP_TZ || "Asia/Karachi";
 const express = require("express");
 const cors = require("cors");
 const { appConfig } = require("./configs/app.config");
-const { connectDb } = require("./configs/db");
+const { connectDb, ensureDb } = require("./configs/db");
 require("./models");
 
 const authRoutes = require("./routes/authRoutes");
@@ -37,6 +37,16 @@ function createApp() {
 
   app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(specs));
 
+  app.use("/api", (req, res, next) =>
+    ensureDb().then(
+      () => next(),
+      (err) => {
+        console.error("Could not connect to MongoDB:", err.message);
+        res.status(503).json({ success: false, message: "Database is not reachable. Try again shortly.", data: null });
+      },
+    ),
+  );
+
   app.use("/api/auth", authRoutes);
   app.use("/api/medicines", medicineRoutes);
   app.use("/api/patients", patientRoutes);
@@ -54,7 +64,7 @@ function createApp() {
 if (require.main === module) {
   connectDb()
     .then(() => {
-      createApp().listen(appConfig.port, () => console.log(`Server started on port ${appConfig.port}`));
+      app.listen(appConfig.port, () => console.log(`Server started on port ${appConfig.port}`));
     })
     .catch((err) => {
       console.error("Could not connect to MongoDB:", err.message);
@@ -62,4 +72,8 @@ if (require.main === module) {
     });
 }
 
-module.exports = { createApp };
+// Hosts that load this file directly (Vercel's Express preset) need the app
+// itself as the export; scripts and tests use createApp().
+const app = createApp();
+app.createApp = createApp;
+module.exports = app;
