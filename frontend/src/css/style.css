@@ -1,0 +1,127 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply relative z-1 bg-whiten font-satoshi text-base font-normal text-body;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-stroke bg-white shadow-card dark:border-strokedark dark:bg-boxdark;
+  }
+  .card-header {
+    @apply flex flex-wrap items-center justify-between gap-3 border-b border-stroke px-5 py-4 dark:border-strokedark;
+  }
+  .card-title {
+    @apply text-base font-semibold text-black dark:text-white;
+  }
+  .page-title {
+    @apply text-title-sm font-bold text-black dark:text-white;
+  }
+  .label {
+    @apply mb-1.5 block text-sm font-medium text-black dark:text-white;
+  }
+  .input {
+    @apply w-full rounded-lg border border-stroke bg-white px-3.5 py-2.5 text-sm text-black outline-none transition placeholder:text-bodydark2 focus:border-primary focus:ring-2 focus:ring-primary/15 disabled:cursor-not-allowed disabled:bg-whiter dark:border-form-strokedark dark:bg-form-input dark:text-white;
+  }
+  .input-error {
+    @apply border-danger focus:border-danger focus:ring-danger/15;
+  }
+  .field-error {
+    @apply mt-1 text-xs text-danger;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-60;
+  }
+  .btn-primary {
+    @apply btn bg-primary text-white hover:bg-primary-dark;
+  }
+  .btn-outline {
+    @apply btn border border-stroke bg-white text-black hover:bg-gray-2 dark:border-strokedark dark:bg-boxdark dark:text-white;
+  }
+  .btn-danger {
+    @apply btn bg-danger text-white hover:opacity-90;
+  }
+  .btn-sm {
+    @apply px-3 py-1.5 text-xs;
+  }
+  .badge {
+    @apply inline-flex items-center whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium;
+  }
+  .kbd {
+    @apply inline-flex min-w-[1.5rem] items-center justify-center rounded border border-stroke bg-gray-2 px-1.5 py-0.5 text-[11px] font-semibold text-black dark:border-strokedark dark:bg-meta-4 dark:text-white;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .table-simple {
+    @apply w-full text-left text-sm;
+  }
+  .table-simple th {
+    @apply bg-[#EDF2F7] px-4 py-3 text-xs font-medium uppercase text-[#505780] dark:bg-meta-4 dark:text-bodydark1;
+  }
+  .table-simple td {
+    @apply border-b border-stroke px-4 py-3 text-[#4A5568] dark:border-strokedark dark:text-bodydark1;
+  }
+}
+
+.main-content-container {
+  background-color: #fbfdfd;
+  height: 100%;
+  width: 100%;
+  overflow: auto;
+}
+.dark .main-content-container {
+  background-color: transparent;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+input[type='number']::-webkit-inner-spin-button,
+input[type='number']::-webkit-outer-spin-button {
+  opacity: 1;
+}
+
+/* Invoice printing: only the invoice sheet is printed. */
+.print-only {
+  display: none;
+}
+@media print {
+  @page {
+    margin: 12mm;
+  }
+  body {
+    background: #fff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block;
+  }
+  .main-content-container,
+  .main-content-container > div {
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #fff !important;
+  }
+  .h-screen {
+    height: auto !important;
+  }
+  .overflow-hidden,
+  .overflow-y-auto {
+    overflow: visible !important;
+  }
+  .print-sheet {
+    border: none !important;
+    box-shadow: none !important;
+    max-width: 100% !important;
+  }
+}

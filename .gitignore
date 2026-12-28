@@ -1,0 +1,4 @@
+# Empty lockfile from an accidental npm run in this folder
+/package-lock.json
+node_modules/
+.env
