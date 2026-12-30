@@ -12,6 +12,10 @@ function summarizeSales(sales, { isDoctor }) {
   const byMedicine = new Map();
   for (const s of sales) {
     for (const l of s.items) {
+      // Units the customer returned do not count.
+      const quantity = l.quantity - (l.returnedQty ?? 0);
+      if (quantity <= 0) continue;
+      const lineTotal = round2(l.lineTotal - (l.returnedTotal ?? 0));
       const info = {
         medicineId: l.medicineId,
         medicineName: l.medicineName,
@@ -23,9 +27,9 @@ function summarizeSales(sales, { isDoctor }) {
       lines.push({
         createdAt: s.createdAt,
         invoiceNo: s.invoiceNo,
-        ...(isDoctor ? {} : { saleId: s._id, doctor: s.doctor, lineTotal: l.lineTotal }),
+        ...(isDoctor ? {} : { saleId: s._id, doctor: s.doctor, lineTotal }),
         ...info,
-        quantity: l.quantity,
+        quantity,
       });
       const key = l.medicineId.toString();
       const row = byMedicine.get(key) ?? {
@@ -35,9 +39,9 @@ function summarizeSales(sales, { isDoctor }) {
         lastSoldAt: s.createdAt,
         ...(isDoctor ? {} : { amount: 0 }),
       };
-      row.quantity += l.quantity;
+      row.quantity += quantity;
       row.times += 1;
-      if (!isDoctor) row.amount = round2(row.amount + l.lineTotal);
+      if (!isDoctor) row.amount = round2(row.amount + lineTotal);
       if (s.createdAt > row.lastSoldAt) row.lastSoldAt = s.createdAt;
       byMedicine.set(key, row);
     }

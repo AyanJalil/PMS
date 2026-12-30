@@ -18,6 +18,7 @@ const USERS = [
   { name: "Sana Pharmacist", email: "pharmacist@pharmacy.com", password: "pharma123", role: "pharmacist" },
   { name: "Dr. Kamran Malik", email: "doctor@pharmacy.com", password: "doctor123", role: "doctor" },
   { name: "Dr. Hina Javed", email: "hina@pharmacy.com", password: "doctor123", role: "doctor" },
+  { name: "Medi Supplies Co.", email: "vendor@pharmacy.com", password: "vendor123", role: "vendor" },
 ];
 
 // [name, company, formula, strength, form, cost, price, minStock, [[batchNo, expiresInDays, qty]]]
@@ -92,7 +93,7 @@ async function seedDatabase({ reset = false, log = console.log } = {}) {
   const users = [];
   for (const u of USERS) users.push(await User.create({ ...u, password: await bcrypt.hash(u.password, 10) }));
   // Day-to-day pharmacy work in the sample history is done by the pharmacist.
-  const [, pharmacist, doctor, doctor2] = users;
+  const [, pharmacist, doctor, doctor2, vendor] = users;
   const doctors = [doctor, doctor2];
   const by = { _id: pharmacist._id, name: pharmacist.name };
   const receivedAt = subDays(new Date(), 30);
@@ -167,12 +168,14 @@ async function seedDatabase({ reset = false, log = console.log } = {}) {
   const { from: lmFrom, to: lmTo } = monthRange(lastMonth);
   await PurchaseRequest.create({
     requestNo: `PR-${pad(await nextSeq("purchaseRequest"), 4)}`,
+    source: "staff",
     createdAt: at(2, 17),
     doctor: userRef(doctor),
     period: { from: lmFrom, to: lmTo },
     items: poItems,
     note: "Restock after last month",
     status: "ordered",
+    vendor: userRef(vendor),
     createdBy: by,
     history: [
       { status: "pending", at: at(2, 17), by },
@@ -181,7 +184,7 @@ async function seedDatabase({ reset = false, log = console.log } = {}) {
   });
 
   log(`Seeded ${users.length} users, ${medicines.length} medicines, ${patients.length} patients, ${sales.length} sales (${LAST_MONTH_SALES.length} last month on doctors' prescriptions), 1 purchase request.`);
-  log("Sign in: admin@pharmacy.com / admin123 (admin), pharmacist@pharmacy.com / pharma123 (pharmacist), doctor@pharmacy.com / doctor123 (doctor)");
+  log("Sign in: admin@pharmacy.com / admin123 (admin), pharmacist@pharmacy.com / pharma123 (pharmacist), doctor@pharmacy.com / doctor123 (doctor), vendor@pharmacy.com / vendor123 (vendor)");
 }
 
 module.exports = { seedDatabase };

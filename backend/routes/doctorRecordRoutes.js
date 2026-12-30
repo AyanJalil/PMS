@@ -18,6 +18,6 @@ router.use(verifyToken);
  *       - { in: query, name: to, required: true, schema: { type: string, example: "2026-11-30" } }
  *       - { in: query, name: doctorId, schema: { type: string } }
  */
-router.get("/", allowRoles("admin", "pharmacist", "doctor"), doctorRecordController.get);
+router.get("/", allowRoles("admin", "doctor"), doctorRecordController.get);
 
 module.exports = router;

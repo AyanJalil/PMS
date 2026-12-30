@@ -91,7 +91,7 @@ const DoctorRecords = () => {
         pageName={isDoctor ? 'My Orders' : doctorName || 'Doctor sales'}
         subtitle={
           isDoctor
-            ? 'Medicines the pharmacy supplied on your prescriptions'
+            ? 'Medicines the pharmacy supplied on your prescriptions. Tick the ones to buy again and create a purchase request.'
             : 'Sales on this doctor’s prescriptions, one row per medicine. Tick the medicines and create a purchase request.'
         }
         actions={
@@ -99,11 +99,9 @@ const DoctorRecords = () => {
             <button className="btn-outline" onClick={() => window.print()} disabled={!data}>
               <PrinterIcon className="h-4 w-4" /> Print
             </button>
-            {!isDoctor && (
-              <button className="btn-primary" disabled={draft.length === 0 || !data?.doctor} onClick={() => setPrOpen(true)}>
-                <TruckIcon className="h-4 w-4" /> Create purchase request ({draft.length})
-              </button>
-            )}
+            <button className="btn-primary" disabled={draft.length === 0 || !data?.doctor} onClick={() => setPrOpen(true)}>
+              <TruckIcon className="h-4 w-4" /> Create purchase request ({draft.length})
+            </button>
           </>
         }
       />
@@ -186,7 +184,7 @@ const DoctorRecords = () => {
                   All entries
                 </button>
               </div>
-              {!isDoctor && tab === 'summary' && data.summary.length > 0 && (
+              {tab === 'summary' && data.summary.length > 0 && (
                 <span className="text-sm text-body">Tick the medicines to put on the purchase request</span>
               )}
             </div>
@@ -201,19 +199,17 @@ const DoctorRecords = () => {
                 <table className="table-simple">
                   <thead>
                     <tr>
-                      {!isDoctor && (
-                        <th className="no-print w-10">
-                          <input
-                            type="checkbox"
-                            className="h-4 w-4 accent-primary"
-                            aria-label="Select all"
-                            checked={allSelected}
-                            onChange={() =>
-                              setSelected(allSelected ? new Set() : new Set(data.summary.map((r) => r.medicineId)))
-                            }
-                          />
-                        </th>
-                      )}
+                      <th className="no-print w-10">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 accent-primary"
+                          aria-label="Select all"
+                          checked={allSelected}
+                          onChange={() =>
+                            setSelected(allSelected ? new Set() : new Set(data.summary.map((r) => r.medicineId)))
+                          }
+                        />
+                      </th>
                       <th>Medicine</th>
                       <th>Company</th>
                       <th>Formula</th>
@@ -229,17 +225,15 @@ const DoctorRecords = () => {
                       const low = r.availableQty !== undefined && r.minStock !== undefined && r.availableQty <= r.minStock;
                       return (
                         <tr key={r.medicineId}>
-                          {!isDoctor && (
-                            <td className="no-print">
-                              <input
-                                type="checkbox"
-                                className="h-4 w-4 accent-primary"
-                                aria-label={`Select ${r.medicineName}`}
-                                checked={selected.has(r.medicineId)}
-                                onChange={() => toggle(r.medicineId)}
-                              />
-                            </td>
-                          )}
+                          <td className="no-print">
+                            <input
+                              type="checkbox"
+                              className="h-4 w-4 accent-primary"
+                              aria-label={`Select ${r.medicineName}`}
+                              checked={selected.has(r.medicineId)}
+                              onChange={() => toggle(r.medicineId)}
+                            />
+                          </td>
                           <td>
                             <span className="font-medium text-black dark:text-white">
                               {[r.medicineName, r.strength].filter(Boolean).join(' ')}
@@ -325,7 +319,7 @@ const DoctorRecords = () => {
                     {requests.map((r) => (
                       <tr key={r.id} className="cursor-pointer hover:bg-gray-2 dark:hover:bg-meta-4" onClick={() => navigate(`/purchase-requests/${r.id}`, { state: { from: { to: location.pathname, label: doctorName } } })}>
                         <td className="font-medium text-primary">{r.requestNo}</td>
-                        <td>{formatDate(r.period.from)} – {formatDate(r.period.to)}</td>
+                        <td>{r.period ? `${formatDate(r.period.from)} – ${formatDate(r.period.to)}` : '—'}</td>
                         <td className="text-right">{r.items.length}</td>
                         <td className="text-right">{r.items.reduce((n, i) => n + i.quantity, 0)}</td>
                         <td>{formatDateTime(r.createdAt)}</td>
@@ -340,13 +334,14 @@ const DoctorRecords = () => {
         </>
       )}
 
-      {!isDoctor && data?.doctor && (
+      {data?.doctor && (
         <PurchaseRequestDialog
           isOpen={prOpen}
           close={() => setPrOpen(false)}
           doctor={data.doctor}
           period={{ from: data.from, to: data.to }}
           lines={draft}
+          showStock={!isDoctor}
         />
       )}
     </>

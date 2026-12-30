@@ -11,6 +11,7 @@ const DEMO_ACCOUNTS = [
   { label: 'Admin', email: 'admin@pharmacy.com', password: 'admin123' },
   { label: 'Pharmacist', email: 'pharmacist@pharmacy.com', password: 'pharma123' },
   { label: 'Doctor', email: 'doctor@pharmacy.com', password: 'doctor123' },
+  { label: 'Vendor', email: 'vendor@pharmacy.com', password: 'vendor123' },
 ];
 
 const SignIn = () => {
@@ -40,7 +41,7 @@ const SignIn = () => {
     }
     login(res.data.user, res.data.token);
     // Role-based redirection: App.tsx mounts the route tree for this role.
-    navigate(res.data.user.role === 'doctor' ? '/catalogue' : '/', { replace: true });
+    navigate(res.data.user.role === 'doctor' ? '/catalogue' : res.data.user.role === 'vendor' ? '/vendor-orders' : '/', { replace: true });
   };
 
   return (
@@ -52,7 +53,7 @@ const SignIn = () => {
         <div className="card p-8">
           <h1 className="text-title-sm font-bold text-black dark:text-white">Sign in</h1>
           <p className="mt-1 text-sm text-body">
-            Pharmacists and doctors use the same sign-in; you will be taken to your own screens.
+            Pharmacists, doctors and vendors use the same sign-in; you will be taken to your own screens.
           </p>
 
           <form className="mt-6 flex flex-col gap-4" onSubmit={handleSubmit} noValidate>

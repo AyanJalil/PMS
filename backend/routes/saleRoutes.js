@@ -10,7 +10,7 @@ router.use(verifyToken);
  * @swagger
  * /sales:
  *   get:
- *     summary: Sales / invoices by day or date range (pharmacy staff)
+ *     summary: Sales / invoices by day or date range; optional search, doctorId and paymentMethod (cash, card, easypaisa, jazzcash or bank) (pharmacy staff)
  *     tags: [Sales]
  *     security: [{ x-auth-token: [] }]
  *     parameters:
@@ -20,7 +20,7 @@ router.use(verifyToken);
  *       - { in: query, name: search, schema: { type: string } }
  *       - { in: query, name: doctorId, schema: { type: string } }
  *   post:
- *     summary: Sale. Optional patientId and doctorId (whose prescription it was). Validates stock, deducts it and returns the invoice (pharmacy staff)
+ *     summary: Sale. Optional patientId and doctorId (whose prescription it was), paymentMethod (cash by default; card, easypaisa, jazzcash or bank), cashReceived for cash and paymentRef (transaction no.) for the others. Validates stock, deducts it and returns the invoice (pharmacy staff)
  *     tags: [Sales]
  *     security: [{ x-auth-token: [] }]
  * /sales/by-medicine:
@@ -33,9 +33,20 @@ router.use(verifyToken);
  *       - { in: query, name: to, schema: { type: string } }
  *       - { in: query, name: search, schema: { type: string } }
  *       - { in: query, name: company, schema: { type: string } }
+ * /sales/next-number:
+ *   get:
+ *     summary: The invoice number the next sale should get, as a preview for the sale screen (pharmacy staff)
+ *     tags: [Sales]
+ *     security: [{ x-auth-token: [] }]
  * /sales/{id}:
  *   get:
- *     summary: One invoice (pharmacy staff)
+ *     summary: One invoice with its returns (pharmacy staff)
+ *     tags: [Sales]
+ *     security: [{ x-auth-token: [] }]
+ *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+ * /sales/{id}/returns:
+ *   post:
+ *     summary: Customer return against this invoice. Body has items (medicineId and quantity), an optional reason and clientRequestId. Puts the stock back into the batches sold from and returns the updated invoice (pharmacy staff)
  *     tags: [Sales]
  *     security: [{ x-auth-token: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
@@ -43,6 +54,8 @@ router.use(verifyToken);
 router.get("/", allowRoles("admin", "pharmacist"), saleController.list);
 router.post("/", allowRoles("admin", "pharmacist"), saleController.create);
 router.get("/by-medicine", allowRoles("admin", "pharmacist"), saleController.byMedicine);
+router.get("/next-number", allowRoles("admin", "pharmacist"), saleController.nextNumber);
 router.get("/:id", allowRoles("admin", "pharmacist"), saleController.get);
+router.post("/:id/returns", allowRoles("admin", "pharmacist"), saleController.createReturn);
 
 module.exports = router;

@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { toast } from 'react-toastify';
 import Modal from '../../components/Dialog/Modal';
+import SelectMenu from '../../components/SelectMenu';
+import SuggestInput from '../../components/SuggestInput';
 import { DOSAGE_FORMS } from '../../constants';
-import { createMedicine, updateMedicine } from '../../services/medicines';
+import { createMedicine, getMedicines, updateMedicine } from '../../services/medicines';
 import { formatMoney, todayISO } from '../../utils/common';
 import type { Medicine } from '../../types';
 
@@ -47,7 +49,22 @@ const MedicineDialog = ({ isOpen, close, onSaved, medicine }: MedicineDialogProp
   const [form, setForm] = useState<Form>(empty);
   const [errors, setErrors] = useState<Partial<Record<keyof Form, string>>>({});
   const [saving, setSaving] = useState(false);
+  // Formulas already in the inventory, offered while typing (one spelling each).
+  const [formulas, setFormulas] = useState<string[]>([]);
   const isEdit = !!medicine;
+
+  useEffect(() => {
+    if (!isOpen) return;
+    getMedicines().then((res) => {
+      if (!res.success) return;
+      const seen = new Map<string, string>();
+      for (const m of res.data) {
+        const f = m.formula?.trim();
+        if (f && !seen.has(f.toLowerCase())) seen.set(f.toLowerCase(), f);
+      }
+      setFormulas([...seen.values()].sort((a, b) => a.localeCompare(b)));
+    });
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -168,16 +185,26 @@ const MedicineDialog = ({ isOpen, close, onSaved, medicine }: MedicineDialogProp
         {field('name', 'Medicine name *', { autoFocus: true })}
         {field('brandName', 'Brand / trade name')}
         {field('company', 'Company / manufacturer *')}
-        {field('formula', 'Formula / generic composition *', { placeholder: 'e.g. Paracetamol' })}
+        <div>
+          <label className="label">Formula / generic composition *</label>
+          <SuggestInput
+            className={`input ${errors.formula ? 'input-error' : ''}`}
+            value={form.formula}
+            onChange={(v) => setForm((f) => ({ ...f, formula: v }))}
+            suggestions={formulas}
+            placeholder="e.g. Paracetamol: type to pick one used before"
+          />
+          {errors.formula && <p className="field-error">{errors.formula}</p>}
+        </div>
         {field('strength', 'Strength', { placeholder: 'e.g. 500mg' })}
         <div>
           <label className="label">Dosage form</label>
-          <select className="input" value={form.dosageForm} onChange={set('dosageForm')}>
-            <option value="">—</option>
-            {DOSAGE_FORMS.map((f) => (
-              <option key={f} value={f}>{f}</option>
-            ))}
-          </select>
+          <SelectMenu
+            aria-label="Dosage form"
+            value={form.dosageForm}
+            onChange={(v) => setForm((f) => ({ ...f, dosageForm: v }))}
+            options={[{ value: '', label: 'Not set' }, ...DOSAGE_FORMS.map((f) => ({ value: f as string, label: f }))]}
+          />
         </div>
       </div>
 

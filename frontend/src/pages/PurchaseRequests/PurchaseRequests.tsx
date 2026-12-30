@@ -1,23 +1,35 @@
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import type { TableColumn } from 'react-data-table-component';
-import { ChevronRightIcon, MagnifyingGlassIcon } from '@heroicons/react/24/outline';
+import { ChevronRightIcon, MagnifyingGlassIcon, PlusIcon, TruckIcon, UserIcon } from '@heroicons/react/24/outline';
 import Breadcrumb from '../../components/Breadcrumbs/Breadcrumb';
 import EmptyState from '../../components/EmptyState';
 import GlobalTable from '../../components/Tables/GlobalTable';
 import Loader from '../../common/Loader';
-import { RequestStatusBadge } from '../../components/StatusBadge';
+import { PaymentStatusBadge, RequestStatusBadge } from '../../components/StatusBadge';
 import useDebounce from '../../hooks/useDebounce';
 import useStore from '../../store/store';
-import { REQUEST_STATUS } from '../../constants';
+import { REQUEST_FLOW, REQUEST_STATUS } from '../../constants';
 import { getPurchaseRequests, getRequestDoctors } from '../../services/purchaseRequests';
-import { formatDate, formatDateTime } from '../../utils/common';
-import type { DoctorRequestSummary, PurchaseRequest, PurchaseRequestStatus } from '../../types';
+import { formatDate, formatDateTime, formatMoney } from '../../utils/common';
+import type { DoctorRequestSummary, PurchaseRequest, PurchaseRequestSource, PurchaseRequestStatus } from '../../types';
 
-const TABS: { value: PurchaseRequestStatus | ''; label: string }[] = [
+// '' = all; 'unpaid' = received vendor orders whose bill is not paid yet.
+type Tab = PurchaseRequestStatus | '' | 'unpaid';
+
+const tabsFor = (source: PurchaseRequestSource | null): { value: Tab; label: string }[] => [
   { value: '', label: 'All' },
-  ...(Object.keys(REQUEST_STATUS) as PurchaseRequestStatus[]).map((s) => ({ value: s, label: REQUEST_STATUS[s].label })),
+  ...(source
+    ? REQUEST_FLOW[source]
+    : (['pending', 'approved', 'ordered', 'accepted', 'dispatched', 'received', 'cancelled'] as PurchaseRequestStatus[])
+  ).map((s) => ({ value: s, label: REQUEST_STATUS[s].label })),
+  ...(source === 'staff' ? [{ value: 'unpaid' as Tab, label: 'Payment pending' }] : []),
+];
+
+const SOURCES: { value: PurchaseRequestSource; label: string; hint: string; Icon: typeof TruckIcon }[] = [
+  { value: 'staff', label: 'Vendor orders', hint: 'Made by you (by hand or from doctor sales), sent to a vendor', Icon: TruckIcon },
+  { value: 'doctor', label: 'Doctor requests', hint: 'Made by doctors, handled by you (no vendor or bill)', Icon: UserIcon },
 ];
 
 // Staff: pick a doctor to see their sales and make a purchase request; below,
@@ -26,7 +38,8 @@ const PurchaseRequests = () => {
   const navigate = useNavigate();
   const isDoctor = useStore((s) => s.userDetails?.role) === 'doctor';
   const [doctors, setDoctors] = useState<DoctorRequestSummary[] | null>(null);
-  const [status, setStatus] = useState<PurchaseRequestStatus | ''>('');
+  const [source, setSource] = useState<PurchaseRequestSource>('staff');
+  const [status, setStatus] = useState<Tab>('');
   const [search, setSearch] = useState('');
   const debounced = useDebounce(search, 250);
   const [rows, setRows] = useState<PurchaseRequest[]>([]);
@@ -45,7 +58,14 @@ const PurchaseRequests = () => {
 
   useEffect(() => {
     setLoading(true);
-    getPurchaseRequests({ status, search: debounced }).then((res) => {
+    let alive = true;
+    getPurchaseRequests({
+      source: isDoctor ? undefined : source,
+      status: status === 'unpaid' ? 'received' : status,
+      payment: status === 'unpaid' ? 'pending' : '',
+      search: debounced,
+    }).then((res) => {
+      if (!alive) return;
       setLoading(false);
       if (!res.success) {
         toast.error(res.message);
@@ -53,7 +73,18 @@ const PurchaseRequests = () => {
       }
       setRows(res.data);
     });
-  }, [status, debounced]);
+    return () => {
+      alive = false;
+    };
+  }, [source, status, debounced, isDoctor]);
+
+  const pickSource = (s: PurchaseRequestSource) => {
+    if (s === source) return;
+    setRows([]);
+    setStatus('');
+    setSource(s);
+  };
+  const vendorTab = !isDoctor && source === 'staff';
 
   const columns: TableColumn<PurchaseRequest>[] = [
     {
@@ -62,16 +93,37 @@ const PurchaseRequests = () => {
       selector: (r) => r.requestNo,
       cell: (r) => <span className="font-medium text-primary">{r.requestNo}</span>,
     },
-    ...(isDoctor ? [] : [{ name: 'Doctor', sortable: true, selector: (r: PurchaseRequest) => r.doctor.name }]),
-    {
-      name: 'Sales period',
-      grow: 1.4,
-      selector: (r) => r.period.from,
-      format: (r) => `${formatDate(r.period.from)} – ${formatDate(r.period.to)}`,
-    },
+    ...(isDoctor
+      ? [
+          {
+            name: 'Sales period',
+            grow: 1.4,
+            selector: (r: PurchaseRequest) => r.period?.from ?? '',
+            format: (r: PurchaseRequest) => (r.period ? `${formatDate(r.period.from)} – ${formatDate(r.period.to)}` : '—'),
+          },
+        ]
+      : [
+          {
+            name: 'Doctor',
+            grow: 1.4,
+            sortable: true,
+            selector: (r: PurchaseRequest) => r.doctor?.name ?? '',
+            cell: (r: PurchaseRequest) =>
+              r.doctor && r.period ? (
+                <span className="py-2">
+                  <span className="block font-medium text-black dark:text-white">{r.doctor.name}</span>
+                  <span className="block text-xs text-body">
+                    {formatDate(r.period.from, 'dd MMM')} – {formatDate(r.period.to, 'dd MMM yy')}
+                  </span>
+                </span>
+              ) : (
+                <span className="badge bg-gray text-body">By hand</span>
+              ),
+          },
+        ]),
     {
       name: 'Medicines',
-      grow: 2,
+      grow: 1.6,
       cell: (r) => (
         <span className="truncate py-2" title={r.items.map((i) => i.medicineName).join(', ')}>
           {r.items.length} · {r.items.slice(0, 3).map((i) => i.medicineName).join(', ')}
@@ -80,8 +132,41 @@ const PurchaseRequests = () => {
       ),
     },
     { name: 'Units', right: true, selector: (r) => r.items.reduce((n, i) => n + i.quantity, 0) },
-    { name: 'Created', sortable: true, grow: 1.3, selector: (r) => r.createdAt, format: (r) => formatDateTime(r.createdAt) },
-    { name: 'Status', sortable: true, selector: (r) => r.status, cell: (r) => <RequestStatusBadge status={r.status} /> },
+    ...(vendorTab
+      ? [
+          {
+            name: 'Vendor',
+            sortable: true,
+            selector: (r: PurchaseRequest) => r.vendor?.name ?? '',
+            cell: (r: PurchaseRequest) => <span className="truncate" title={r.vendor?.name}>{r.vendor?.name ?? '—'}</span>,
+          },
+          {
+            name: 'Bill',
+            right: true,
+            sortable: true,
+            selector: (r: PurchaseRequest) => r.bill?.total ?? 0,
+            format: (r: PurchaseRequest) => (r.bill ? formatMoney(r.bill.total) : '—'),
+          },
+        ]
+      : []),
+    {
+      name: 'Created',
+      sortable: true,
+      selector: (r) => r.createdAt,
+      format: (r) => (vendorTab ? formatDate(r.createdAt) : formatDateTime(r.createdAt)),
+    },
+    {
+      name: 'Status',
+      sortable: true,
+      grow: 1.5,
+      selector: (r) => r.status,
+      cell: (r) => (
+        <span className="flex flex-wrap gap-1 py-2">
+          <RequestStatusBadge status={r.status} />
+          {vendorTab && r.payment && <PaymentStatusBadge status={r.payment.status} />}
+        </span>
+      ),
+    },
   ];
 
   return (
@@ -91,11 +176,48 @@ const PurchaseRequests = () => {
         subtitle={
           isDoctor
             ? 'Medicines the pharmacy is buying again based on your prescriptions'
-            : 'Choose a doctor to see their sales and create a purchase request'
+            : source === 'staff'
+              ? 'Make a vendor order by hand, or choose a doctor to order from their sales'
+              : 'Purchase requests doctors made themselves'
+        }
+        actions={
+          isDoctor ? (
+            <Link to="/orders" className="btn-primary">
+              <PlusIcon className="h-4 w-4" /> New purchase request
+            </Link>
+          ) : (
+            <Link to="/purchase-requests/new" className="btn-primary">
+              <PlusIcon className="h-4 w-4" /> New vendor order
+            </Link>
+          )
         }
       />
 
       {!isDoctor && (
+        <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-2" role="tablist" aria-label="Kind of purchase request">
+          {SOURCES.map(({ value, label, hint, Icon }) => (
+            <button
+              key={value}
+              role="tab"
+              aria-selected={source === value}
+              onClick={() => pickSource(value)}
+              className={`flex items-center gap-3 rounded-lg border-2 bg-white p-4 text-left dark:bg-boxdark ${
+                source === value ? 'border-primary' : 'border-stroke hover:border-primary/40 dark:border-strokedark'
+              }`}
+            >
+              <span className={`flex h-10 w-10 items-center justify-center rounded-full ${source === value ? 'bg-primary text-white' : 'bg-gray-2 text-body dark:bg-meta-4'}`}>
+                <Icon className="h-5 w-5" />
+              </span>
+              <span>
+                <span className="block font-semibold text-black dark:text-white">{label}</span>
+                <span className="block text-xs text-body">{hint}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {vendorTab && (
         <div className="card mb-6">
           <div className="card-header">
             <h3 className="card-title">Doctors</h3>
@@ -148,8 +270,10 @@ const PurchaseRequests = () => {
       <div className="card">
         <div className="card-header flex-wrap">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="card-title mr-2">{isDoctor ? 'My purchase requests' : 'All purchase requests'}</h3>
-            {TABS.map((t) => (
+            <h3 className="card-title mr-2">
+              {isDoctor ? 'My purchase requests' : source === 'staff' ? 'Vendor orders' : 'Doctor requests'}
+            </h3>
+            {tabsFor(isDoctor ? null : source).map((t) => (
               <button
                 key={t.value}
                 className={status === t.value ? 'btn-primary btn-sm' : 'btn-outline btn-sm'}

@@ -8,3 +8,5 @@ require("./PurchaseRequest");
 require("./StockMovement");
 require("./Counter");
 require("./IdempotencyKey");
+require("./DrawerSession");
+require("./Setting");

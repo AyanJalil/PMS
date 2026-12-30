@@ -1,91 +1,201 @@
-import Logo from './Logo';
-import { formatDateTime, formatMoney } from '../utils/common';
-import type { Sale } from '../types';
+import { useEffect } from 'react';
+import { PAYMENT_METHOD, RECEIPT_DEFAULTS, methodOf } from '../constants';
+import useStore from '../store/store';
+import { getReceiptSettings } from '../services/settings';
+import { formatDate, formatMoney } from '../utils/common';
+import type { ReceiptSettings, Sale } from '../types';
 
-// The printed bill. Used on the invoice page and, hidden on screen, on the
-// sale screen so a completed sale can print straight away.
-const InvoiceSheet = ({ sale }: { sale: Sale }) => (
-  <>
-    <div className="print-sheet card mx-auto max-w-3xl p-8">
-      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-stroke pb-6 dark:border-strokedark">
-        <div>
-          <Logo />
-          <p className="mt-3 text-xs text-body">Sale invoice / receipt</p>
-        </div>
-        <div className="text-right text-sm">
-          <p className="text-lg font-bold text-black dark:text-white">{sale.invoiceNo}</p>
-          <p className="text-body">{formatDateTime(sale.createdAt)}</p>
-          <p className="mt-1 text-body">Served by {sale.soldBy.name}</p>
-        </div>
-      </div>
+// The printed bill: a narrow till receipt (80 mm roll), not an A4 page. Used on
+// the invoice page and, hidden on screen, on the sale screen so a completed sale
+// can print straight away.
 
-      <div className="grid grid-cols-1 gap-4 border-b border-stroke py-5 text-sm sm:grid-cols-2 dark:border-strokedark">
-        <div>
-          <p className="text-xs font-semibold uppercase text-bodydark2">Patient</p>
-          {sale.patient ? (
-            <>
-              <p className="mt-1 font-medium text-black dark:text-white">{sale.patient.name}</p>
-              <p className="text-body">{sale.patient.phone}</p>
-              {sale.patient.identifier && <p className="text-body">ID: {sale.patient.identifier}</p>}
-            </>
-          ) : (
-            <p className="mt-1 text-body">Walk-in customer</p>
-          )}
-        </div>
-        {sale.doctor && (
-          <div className="sm:text-right">
-            <p className="text-xs font-semibold uppercase text-bodydark2">Prescribed by</p>
-            <p className="mt-1 font-medium text-black dark:text-white">{sale.doctor.name}</p>
-          </div>
+const num = (n: number) =>
+  Number(n || 0).toLocaleString('en-PK', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
+const Rule = () => <div className="my-1.5 border-t border-dashed border-black" />;
+
+const Row = ({
+  label,
+  value,
+  strong = false,
+}: {
+  label: string;
+  value: string;
+  strong?: boolean;
+}) => (
+  <div
+    className={`flex justify-between gap-2 ${strong ? 'text-[14px] font-bold' : ''}`}
+  >
+    <span>{label}</span>
+    <span className="tabular-nums">{value}</span>
+  </div>
+);
+
+// receipt: the bill text to use (Bill Settings preview); by default the saved one.
+const InvoiceSheet = ({ sale, receipt }: { sale: Sale; receipt?: ReceiptSettings }) => {
+  const saved = useStore((s) => s.receipt);
+  const setReceipt = useStore((s) => s.setReceipt);
+  useEffect(() => {
+    if (receipt) return;
+    getReceiptSettings().then((res) => res.success && setReceipt(res.data));
+  }, [receipt, setReceipt]);
+  const STORE = receipt ?? saved ?? RECEIPT_DEFAULTS;
+
+  const units = sale.items.reduce((s, l) => s + l.quantity, 0);
+  const returned = sale.returnedTotal ?? 0;
+
+  return (
+    <div className="print-sheet receipt mx-auto w-[340px] max-w-full bg-white px-4 py-5 font-sans text-[12px] leading-snug text-black shadow-card">
+      {/* Shop */}
+      <div className="text-center">
+        <p className="break-words text-[20px] font-bold uppercase leading-tight">
+          {STORE.name}
+        </p>
+        {STORE.address && (
+          <p className="mt-0.5 whitespace-pre-line">{STORE.address}</p>
         )}
+        {STORE.phone && <p>PHONE : {STORE.phone}</p>}
+        {STORE.licence && <p>{STORE.licence}</p>}
       </div>
 
-      <table className="mt-5 w-full text-sm">
+      <div className="mt-2 flex justify-between gap-2">
+        <span>Bill No: {sale.invoiceNo}</span>
+        <span>Date: {formatDate(sale.createdAt, 'dd - MMM - yyyy')}</span>
+      </div>
+      <div className="flex justify-between gap-2">
+        <span>Cashier: {sale.soldBy.name}</span>
+        <span>{formatDate(sale.createdAt, 'hh:mm a')}</span>
+      </div>
+      {sale.patient && (
+        <p>
+          Patient: {sale.patient.name}
+          {sale.patient.phone ? ` · ${sale.patient.phone}` : ''}
+        </p>
+      )}
+      {sale.doctor && <p>Doctor: {sale.doctor.name}</p>}
+
+      <Rule />
+
+      {/* Lines */}
+      <table className="w-full border-collapse">
         <thead>
-          <tr className="border-b border-stroke text-left text-xs uppercase text-bodydark2 dark:border-strokedark">
-            <th className="py-2">#</th>
-            <th className="py-2">Medicine</th>
-            <th className="py-2 text-right">Qty</th>
-            <th className="py-2 text-right">Unit price</th>
-            <th className="py-2 text-right">Total</th>
+          <tr className="text-left font-bold">
+            <th className="w-5 pb-1 align-bottom">SN</th>
+            <th className="pb-1 align-bottom">Item</th>
+            <th className="w-7 pb-1 text-right align-bottom">Qty</th>
+            <th className="w-14 pb-1 text-right align-bottom">Price</th>
+            <th className="w-16 pb-1 text-right align-bottom">Amt</th>
+          </tr>
+          <tr>
+            <td colSpan={5} className="p-0">
+              <div className="border-t border-dashed border-black" />
+            </td>
           </tr>
         </thead>
         <tbody>
           {sale.items.map((l, i) => (
-            <tr key={l.medicineId} className="border-b border-stroke dark:border-strokedark">
-              <td className="py-3 align-top text-body">{i + 1}</td>
-              <td className="py-3">
-                <p className="font-medium text-black dark:text-white">
-                  {[l.medicineName, l.strength, l.dosageForm].filter(Boolean).join(' ')}
-                </p>
-                <p className="text-xs text-body">
-                  {l.formula} · {l.company} · Batch {l.batches.map((b) => b.batchNo).join(', ')}
-                </p>
+            <tr key={l.medicineId} className="align-top">
+              <td className="pt-1.5">{i + 1}</td>
+              <td className="pt-1.5 pr-1">
+                {[l.medicineName, l.strength, l.dosageForm]
+                  .filter(Boolean)
+                  .join(' ')}
+                {STORE.showBatch && l.batches.length > 0 && (
+                  <span className="block text-[10px]">
+                    Batch {l.batches.map((b) => b.batchNo).join(', ')}
+                  </span>
+                )}
+                {(l.returnedQty ?? 0) > 0 && (
+                  <span className="block text-[10px] font-semibold">
+                    {l.returnedQty} returned
+                  </span>
+                )}
               </td>
-              <td className="py-3 text-right align-top">{l.quantity}</td>
-              <td className="py-3 text-right align-top">{formatMoney(l.unitPrice)}</td>
-              <td className="py-3 text-right align-top font-medium text-black dark:text-white">{formatMoney(l.lineTotal)}</td>
+              <td className="pt-1.5 text-right">{l.quantity}</td>
+              <td className="pt-1.5 text-right tabular-nums">
+                {num(l.unitPrice)}
+              </td>
+              <td className="pt-1.5 text-right tabular-nums">
+                {num(l.lineTotal)}
+              </td>
             </tr>
           ))}
         </tbody>
       </table>
 
-      <div className="mt-5 flex justify-end">
-        <div className="w-full max-w-xs">
-          <div className="flex justify-between py-1 text-sm">
-            <span className="text-body">Items</span>
-            <span>{sale.items.reduce((s, l) => s + l.quantity, 0)} unit(s)</span>
-          </div>
-          <div className="mt-2 flex justify-between border-t-2 border-black pt-3 text-lg font-bold text-black dark:border-white dark:text-white">
-            <span>Grand total</span>
-            <span>{formatMoney(sale.grandTotal)}</span>
-          </div>
-        </div>
+      <Rule />
+      <div className="flex justify-between gap-2">
+        <span>Subtotal</span>
+        <span>{units}</span>
+        <span className="tabular-nums">{formatMoney(sale.grandTotal)}</span>
+      </div>
+      <Rule />
+
+      {/* Totals */}
+      <div className="ml-auto w-[70%] space-y-0.5">
+        <Row label="Grand total" value={formatMoney(sale.grandTotal)} strong />
+        <Row label="Paid by" value={PAYMENT_METHOD[methodOf(sale.payment)].label} />
+        {sale.payment?.reference && <Row label="Txn no." value={sale.payment.reference} />}
+        {sale.payment?.cash != null && (
+          <>
+            <Row label="Cash" value={num(sale.payment.cash)} />
+            <Row label="Change" value={num(sale.payment.change ?? 0)} />
+          </>
+        )}
+        {returned > 0 && (
+          <>
+            <Row label="Returned" value={`− ${num(returned)}`} />
+            <Row
+              label="Net paid"
+              value={formatMoney(sale.grandTotal - returned)}
+              strong
+            />
+          </>
+        )}
       </div>
 
-      <p className="mt-10 text-center text-xs text-bodydark2">Thank you. Please keep this receipt for your records.</p>
+      {(sale.returns?.length ?? 0) > 0 && (
+        <>
+          <Rule />
+          <p className="font-bold">Returns</p>
+          {sale.returns!.map((r) => (
+            <div key={r.returnNo} className="mt-1">
+              <div className="flex justify-between gap-2">
+                <span>
+                  {r.returnNo} · {formatDate(r.at, 'dd MMM, hh:mm a')}
+                </span>
+                <span className="tabular-nums">− {num(r.refund)}</span>
+              </div>
+              <p className="text-[10px]">
+                {r.items
+                  .map(
+                    (x) =>
+                      `${[x.medicineName, x.strength].filter(Boolean).join(' ')} × ${x.quantity}`,
+                  )
+                  .join(', ')}
+                {r.reason ? ` · ${r.reason}` : ''}
+              </p>
+            </div>
+          ))}
+        </>
+      )}
+
+      {(STORE.footer || STORE.footerNote) && (
+        <>
+          <Rule />
+          {STORE.footer && <p className="text-center">{STORE.footer}</p>}
+          {STORE.footerNote && (
+            <p className="whitespace-pre-line text-center text-[10px]">
+              {STORE.footerNote}
+            </p>
+          )}
+        </>
+      )}
     </div>
-  </>
-);
+  );
+};
 
 export default InvoiceSheet;

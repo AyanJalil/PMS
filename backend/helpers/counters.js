@@ -12,4 +12,15 @@ async function nextSeq(name, session) {
   return c.seq;
 }
 
-module.exports = { nextSeq, pad };
+/** The value nextSeq would give now, without taking it (a preview only). */
+async function peekSeq(name) {
+  const c = await Counter.findById(name).lean();
+  return (c?.seq ?? 0) + 1;
+}
+
+// Short numbers: the sequences never restart, so no date is needed to keep
+// them unique. Older invoices keep their INV-yyMMdd-0000 numbers.
+const invoiceNoOf = (seq) => `INV-${pad(seq, 4)}`;
+const returnNoOf = (seq) => `RET-${pad(seq, 4)}`;
+
+module.exports = { nextSeq, peekSeq, pad, invoiceNoOf, returnNoOf };

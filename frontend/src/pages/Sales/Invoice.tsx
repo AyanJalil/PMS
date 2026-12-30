@@ -7,9 +7,11 @@ import EmptyState from '../../components/EmptyState';
 import InvoiceSheet from '../../components/InvoiceSheet';
 import Loader from '../../common/Loader';
 import { getSale } from '../../services/sales';
+import useStore from '../../store/store';
 import type { Sale } from '../../types';
 
 const Invoice = () => {
+  const isAdmin = useStore((st) => st.userDetails?.role) === 'admin';
   const { id = '' } = useParams();
   // ?print=1 (opened from the sale screen with P): print straight away.
   const [params] = useSearchParams();
@@ -37,7 +39,9 @@ const Invoice = () => {
   if (notFound) return <EmptyState text="Invoice not found" />;
   if (!sale) return <Loader fullScreen={false} />;
 
-  const back = { to: '/sales', label: 'Sales & Invoices' };
+  const back = isAdmin
+    ? { to: '/sales', label: 'Sales & Invoices' }
+    : { to: '/sales/new', label: 'POS' };
 
   return (
     <>

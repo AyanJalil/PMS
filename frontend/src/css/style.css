@@ -94,8 +94,10 @@ input[type='number']::-webkit-outer-spin-button {
   display: none;
 }
 @media print {
+  /* Small page margin so the receipt fits an 80 mm roll; other printed
+     sheets add their own padding below. */
   @page {
-    margin: 12mm;
+    margin: 3mm;
   }
   body {
     background: #fff !important;
@@ -115,6 +117,15 @@ input[type='number']::-webkit-outer-spin-button {
   .h-screen {
     height: auto !important;
   }
+  /* The sale screen fills the window on screen only. */
+  .fit-screen,
+  .fit-screen * {
+    overflow: visible !important;
+    max-height: none !important;
+  }
+  .fit-screen .h-full {
+    height: auto !important;
+  }
   .overflow-hidden,
   .overflow-y-auto {
     overflow: visible !important;
@@ -123,5 +134,14 @@ input[type='number']::-webkit-outer-spin-button {
     border: none !important;
     box-shadow: none !important;
     max-width: 100% !important;
+  }
+  .print-sheet:not(.receipt) {
+    padding: 9mm !important;
+  }
+  /* The sale bill is a till receipt for an 80 mm roll. */
+  .receipt {
+    width: 76mm !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
   }
 }

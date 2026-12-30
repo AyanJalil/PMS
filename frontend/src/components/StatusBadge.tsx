@@ -1,8 +1,13 @@
-import { REQUEST_STATUS } from '../constants';
-import type { PurchaseRequestStatus } from '../types';
+import { REQUEST_STATUS, VENDOR_PAYMENT } from '../constants';
+import type { PurchaseRequestStatus, VendorPaymentStatus } from '../types';
 
 export const RequestStatusBadge = ({ status }: { status: PurchaseRequestStatus }) => {
-  const s = REQUEST_STATUS[status];
+  const s = REQUEST_STATUS[status] ?? { label: status, className: 'bg-gray text-body' };
+  return <span className={`badge ${s.className}`}>{s.label}</span>;
+};
+
+export const PaymentStatusBadge = ({ status }: { status: VendorPaymentStatus }) => {
+  const s = VENDOR_PAYMENT[status];
   return <span className={`badge ${s.className}`}>{s.label}</span>;
 };
 

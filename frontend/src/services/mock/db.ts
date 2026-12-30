@@ -10,11 +10,13 @@ import type {
   Patient,
   Sale,
   StockMovement,
+  DrawerSession,
+  ReceiptSettings,
   UserRole,
 } from '../../types';
 
 export const DB_KEY = 'pharmacy-mock-db';
-const DB_VERSION = 5; // 2: pharmacist role; 3: doctor records; 5: purchase requests made from doctor sales
+const DB_VERSION = 7; // 2: pharmacist role; 3: doctor records; 5: purchase requests made from doctor sales; 6: vendor; 7: vendor bill and payment
 
 export interface UserRecord {
   id: string;
@@ -42,7 +44,9 @@ export interface DB {
   sales: Sale[];
   purchaseRequests: PurchaseRequest[];
   movements: StockMovement[];
-  counters: { invoice: number; purchaseRequest: number };
+  counters: { invoice: number; purchaseRequest: number; return?: number };
+  drawers?: DrawerSession[];
+  receipt?: ReceiptSettings; // bill text the admin saved
   processed: Record<string, string>; // clientRequestId -> created record id
 }
 
@@ -138,10 +142,11 @@ export const seedDB = (): DB => {
   const pharmacist = account('u_pharmacist', 'Sana Pharmacist', 'pharmacist@pharmacy.com', 'pharma123', 'pharmacist');
   const doctor = account('u_doctor', 'Dr. Kamran Malik', 'doctor@pharmacy.com', 'doctor123', 'doctor');
   const doctor2 = account('u_doctor2', 'Dr. Hina Javed', 'hina@pharmacy.com', 'doctor123', 'doctor');
+  const vendor = account('u_vendor', 'Medi Supplies Co.', 'vendor@pharmacy.com', 'vendor123', 'vendor');
 
   const db: DB = {
     version: DB_VERSION,
-    users: [admin, pharmacist, doctor, doctor2],
+    users: [admin, pharmacist, doctor, doctor2, vendor],
     medicines: [],
     patients: [],
     sales: [],

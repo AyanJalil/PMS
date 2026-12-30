@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const { userRef, patientRef } = require("./refs");
+const { PAYMENT_METHODS } = require("../constants");
 
 const { Schema } = mongoose;
 
@@ -20,7 +21,40 @@ const SaleLineSchema = new Schema(
     // What the pharmacy paid for these units (average over the batches used).
     unitCost: Number,
     costTotal: Number,
-    batches: [{ _id: false, batchNo: String, expiryDate: String, quantity: Number, purchaseCost: Number }],
+    // returned: units of this batch given back on returns so far.
+    batches: [
+      { _id: false, batchNo: String, expiryDate: String, quantity: Number, purchaseCost: Number, returned: Number },
+    ],
+    // Running totals of what customers returned from this line.
+    returnedQty: { type: Number, default: 0 },
+    returnedTotal: { type: Number, default: 0 },
+    returnedCost: { type: Number, default: 0 },
+  },
+  { _id: false },
+);
+
+// A customer return against this invoice: stock goes back, money is refunded.
+const SaleReturnSchema = new Schema(
+  {
+    returnNo: { type: String, required: true },
+    at: { type: Date, default: Date.now },
+    by: { type: userRef, required: true },
+    reason: String,
+    items: [
+      {
+        _id: false,
+        medicineId: { type: Schema.Types.ObjectId, ref: "Medicine", required: true },
+        medicineName: String,
+        strength: String,
+        quantity: { type: Number, required: true, min: 1 },
+        unitPrice: Number,
+        amount: Number, // refunded for this line
+        cost: Number, // purchase cost of the units returned
+        batches: [{ _id: false, batchNo: String, expiryDate: String, quantity: Number }],
+      },
+    ],
+    refund: { type: Number, required: true },
+    cost: Number,
   },
   { _id: false },
 );
@@ -39,9 +73,24 @@ const SaleSchema = new Schema({
   // The doctor whose prescription this was, when the pharmacist records one.
   // The sale then also appears in that doctor's record.
   doctor: { type: userRef, default: null },
+  // Cash the customer handed over and the change given back, when typed in.
+  // method: how it was paid (older sales have none: cash). cash and change only
+  // for cash; reference: transaction id of a card / wallet / bank payment.
+  payment: {
+    _id: false,
+    method: { type: String, enum: PAYMENT_METHODS },
+    cash: Number,
+    change: Number,
+    reference: String,
+  },
+  // Returns against this invoice. Reports count a sale net of them.
+  returns: { type: [SaleReturnSchema], default: [] },
+  returnedTotal: { type: Number, default: 0 },
+  returnedCost: { type: Number, default: 0 },
 });
 
 SaleSchema.index({ "patient._id": 1, createdAt: -1 });
 SaleSchema.index({ "doctor._id": 1, createdAt: -1 });
+SaleSchema.index({ "returns.at": 1 });
 
 module.exports = mongoose.model("Sale", SaleSchema);

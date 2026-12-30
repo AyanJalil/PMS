@@ -8,6 +8,8 @@ import {
   HomeIcon,
   ShoppingCartIcon,
   ChartBarIcon,
+  ClockIcon,
+  ReceiptPercentIcon,
   TruckIcon,
   UserGroupIcon,
 } from '@heroicons/react/24/outline';
@@ -17,6 +19,7 @@ import Logo from '../Logo';
 interface SidebarProps {
   sidebarOpen: boolean;
   setSidebarOpen: (arg: boolean) => void;
+  collapsed?: boolean; // hidden on large screens (header button or Ctrl+B)
 }
 
 type NavItem = {
@@ -37,9 +40,10 @@ const STAFF_NAV: NavGroup[] = [
   {
     heading: 'Pharmacy',
     items: [
-      { to: '/sales/new', label: 'New Sale', icon: ShoppingCartIcon },
+      { to: '/sales/new', label: 'POS', icon: ShoppingCartIcon },
       { to: '/sales', label: 'Sales & Invoices', icon: DocumentTextIcon, end: true },
       { to: '/medicine-sales', label: 'Medicine Sales', icon: ChartBarIcon },
+      { to: '/shifts', label: 'Shift Closings', icon: ClockIcon },
     ],
   },
   {
@@ -51,10 +55,20 @@ const STAFF_NAV: NavGroup[] = [
   },
 ];
 
+// Pharmacists work at the counter: no dashboard, sales reports or purchase requests.
+const ADMIN_ONLY_PATHS = ['/', '/sales', '/medicine-sales', '/purchase-requests'];
+
+// The admin does not sell at the counter, so POS is left out of the admin's
+// menu (the page is still reachable, e.g. from "New sale" on Sales & Invoices).
+const PHARMACIST_ONLY_PATHS = ['/sales/new'];
+
 const ADMIN_ONLY_NAV: NavGroup[] = [
   {
     heading: 'Administration',
-    items: [{ to: '/users', label: 'User Management', icon: UserGroupIcon }],
+    items: [
+      { to: '/users', label: 'User Management', icon: UserGroupIcon },
+      { to: '/settings/bill', label: 'Bill Settings', icon: ReceiptPercentIcon },
+    ],
   },
 ];
 
@@ -69,12 +83,30 @@ const DOCTOR_NAV: NavGroup[] = [
   },
 ];
 
-const Sidebar = ({ sidebarOpen, setSidebarOpen }: SidebarProps) => {
+const VENDOR_NAV: NavGroup[] = [
+  {
+    heading: 'Vendor',
+    items: [{ to: '/vendor-orders', label: 'Orders', icon: TruckIcon }],
+  },
+];
+
+const Sidebar = ({ sidebarOpen, setSidebarOpen, collapsed = false }: SidebarProps) => {
   const { pathname } = useLocation();
   const role = useStore((state) => state.userDetails?.role);
   const sidebar = useRef<HTMLElement>(null);
   const nav =
-    role === 'doctor' ? DOCTOR_NAV : role === 'admin' ? [...STAFF_NAV, ...ADMIN_ONLY_NAV] : STAFF_NAV;
+    role === 'doctor'
+      ? DOCTOR_NAV
+      : role === 'vendor'
+        ? VENDOR_NAV
+        : role === 'admin'
+        ? [
+            ...STAFF_NAV.map((g) => ({ ...g, items: g.items.filter((i) => !PHARMACIST_ONLY_PATHS.includes(i.to)) })),
+            ...ADMIN_ONLY_NAV,
+          ]
+        : STAFF_NAV.map((g) => ({ ...g, items: g.items.filter((i) => !ADMIN_ONLY_PATHS.includes(i.to)) })).filter(
+            (g) => g.items.length > 0,
+          );
 
   // Close the mobile drawer after navigating.
   useEffect(() => {
@@ -100,9 +132,9 @@ const Sidebar = ({ sidebarOpen, setSidebarOpen }: SidebarProps) => {
       )}
       <aside
         ref={sidebar}
-        className={`no-print absolute left-0 top-0 z-9999 flex h-full w-64 flex-col overflow-y-hidden border-r border-stroke bg-white duration-300 ease-linear dark:border-strokedark dark:bg-boxdark lg:static lg:translate-x-0 ${
+        className={`no-print absolute left-0 top-0 z-9999 flex h-full w-64 shrink-0 flex-col overflow-y-hidden border-r border-stroke bg-white duration-300 ease-linear dark:border-strokedark dark:bg-boxdark lg:static lg:translate-x-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
+        } ${collapsed ? 'lg:hidden' : ''}`}
       >
         <div className="flex h-16 items-center justify-between gap-2 border-b border-stroke px-5 dark:border-strokedark">
           <NavLink to="/">

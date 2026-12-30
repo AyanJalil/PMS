@@ -114,7 +114,6 @@ const MedicineSales = () => {
   const t = data?.totals;
   const cards = t
     ? [
-        { label: 'Units sold', value: String(t.quantity), cls: 'text-black dark:text-white' },
         { label: 'Original cost', value: formatMoney(t.costTotal), cls: 'text-black dark:text-white' },
         { label: 'Sale', value: formatMoney(t.saleTotal), cls: 'text-black dark:text-white' },
         { label: 'Profit', value: formatMoney(t.profit), cls: tone(t.profit) },
@@ -168,7 +167,7 @@ const MedicineSales = () => {
       </div>
 
       {t && (
-        <div className="mb-6 grid grid-cols-2 gap-4 md:grid-cols-5">
+        <div className="mb-6 grid grid-cols-2 gap-4 md:grid-cols-4">
           {cards.map((c) => (
             <div key={c.label} className="card p-4">
               <p className="text-xs uppercase text-bodydark2">{c.label}</p>

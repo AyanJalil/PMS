@@ -18,6 +18,8 @@ const saleRoutes = require("./routes/saleRoutes");
 const doctorRecordRoutes = require("./routes/doctorRecordRoutes");
 const purchaseRequestRoutes = require("./routes/purchaseRequestRoutes");
 const dashboardRoutes = require("./routes/dashboardRoutes");
+const drawerRoutes = require("./routes/drawerRoutes");
+const settingsRoutes = require("./routes/settingsRoutes");
 const { swaggerUi, specs } = require("./swagger");
 const { errorHandler, notFoundRoute } = require("./middleware/errorHandler");
 
@@ -55,6 +57,8 @@ function createApp() {
   app.use("/api/doctor-records", doctorRecordRoutes);
   app.use("/api/purchase-requests", purchaseRequestRoutes);
   app.use("/api/dashboard", dashboardRoutes);
+  app.use("/api/drawer", drawerRoutes);
+  app.use("/api/settings", settingsRoutes);
 
   app.use("/api", notFoundRoute);
   app.use(errorHandler);

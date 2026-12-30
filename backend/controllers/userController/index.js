@@ -29,7 +29,7 @@ const readEmail = (v) => {
 
 const readRole = (v) => {
   const role = required(v, "Role");
-  if (!ROLES.includes(role)) invalid("Role must be admin, pharmacist or doctor");
+  if (!ROLES.includes(role)) invalid("Role must be admin, pharmacist, doctor or vendor");
   return role;
 };
 

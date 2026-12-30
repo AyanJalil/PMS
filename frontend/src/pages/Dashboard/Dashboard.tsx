@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import ReactApexChart from 'react-apexcharts';
 import type { ApexOptions } from 'apexcharts';
-import { format, parseISO } from 'date-fns';
+import { format, parseISO, subDays, subMonths } from 'date-fns';
 import { toast } from 'react-toastify';
 import {
   BanknotesIcon,
@@ -14,9 +14,39 @@ import Breadcrumb from '../../components/Breadcrumbs/Breadcrumb';
 import CardDataStats from '../../components/CardDataStats';
 import EmptyState from '../../components/EmptyState';
 import Loader from '../../common/Loader';
+import useStore from '../../store/store';
 import { getDashboardSummary } from '../../services/dashboard';
 import { formatDate, formatMoney, todayISO } from '../../utils/common';
 import type { DashboardSummary, ExpiryAlert } from '../../types';
+
+type Preset = 'today' | 'week' | 'month' | 'quarter' | 'custom';
+
+const PRESETS: { key: Preset; label: string }[] = [
+  { key: 'today', label: 'Today' },
+  { key: 'week', label: 'Last week' },
+  { key: 'month', label: 'Last month' },
+  { key: 'quarter', label: '3 months' },
+  { key: 'custom', label: 'Range' },
+];
+
+const ymd = (d: Date) => format(d, 'yyyy-MM-dd');
+
+// Each preset ends today and counts today in: last week is the last 7 days.
+const presetRange = (p: Exclude<Preset, 'custom'>): [string, string] => {
+  const now = new Date();
+  if (p === 'week') return [ymd(subDays(now, 6)), ymd(now)];
+  if (p === 'month') return [ymd(subDays(subMonths(now, 1), -1)), ymd(now)];
+  if (p === 'quarter') return [ymd(subDays(subMonths(now, 3), -1)), ymd(now)];
+  return [ymd(now), ymd(now)];
+};
+
+const shortDay = (d: string) => format(parseISO(d), 'dd MMM');
+const rangeText = (from: string, to: string) =>
+  from === to
+    ? formatDate(from)
+    : from.slice(0, 4) === to.slice(0, 4)
+      ? `${shortDay(from)} – ${formatDate(to)}`
+      : `${formatDate(from)} – ${formatDate(to)}`;
 
 const ExpiryTable = ({ rows, expired }: { rows: ExpiryAlert[]; expired?: boolean }) =>
   rows.length === 0 ? (
@@ -57,15 +87,19 @@ const ExpiryTable = ({ rows, expired }: { rows: ExpiryAlert[]; expired?: boolean
   );
 
 const Dashboard = () => {
+  const isAdmin = useStore((s) => s.userDetails?.role) === 'admin';
   const navigate = useNavigate();
-  const [date, setDate] = useState(todayISO());
+  const [preset, setPreset] = useState<Preset>('today');
+  const [[from, to], setRange] = useState<[string, string]>(() => presetRange('today'));
+  // The custom range being typed; applied once both ends are valid.
+  const [draft, setDraft] = useState<[string, string]>([from, to]);
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    getDashboardSummary(date).then((res) => {
+    getDashboardSummary(from, to).then((res) => {
       if (!alive) return;
       setLoading(false);
       if (!res.success) {
@@ -77,12 +111,51 @@ const Dashboard = () => {
     return () => {
       alive = false;
     };
-  }, [date]);
+  }, [from, to]);
+
+  const choose = (p: Preset) => {
+    setPreset(p);
+    if (p === 'custom') {
+      setDraft([from, to]);
+      return;
+    }
+    setRange(presetRange(p));
+  };
+
+  const editDraft = (i: 0 | 1, value: string) => {
+    const next: [string, string] = i === 0 ? [value, draft[1]] : [draft[0], value];
+    setDraft(next);
+    const [a, b] = next;
+    if (a && b && a <= b) setRange([a, b]);
+  };
 
   if (!data) return <Loader fullScreen={false} />;
 
-  const isToday = date === todayISO();
-  const dayLabel = isToday ? "Today's" : format(parseISO(date), 'dd MMM');
+  const oneDay = from === to;
+  const isToday = oneDay && to === todayISO();
+  const periodName =
+    preset === 'week' ? 'Last week' : preset === 'month' ? 'Last month' : preset === 'quarter' ? 'Last 3 months' : null;
+  const salesTitle = isToday
+    ? "Today's sales"
+    : oneDay
+      ? `Sales on ${shortDay(to)}`
+      : periodName
+        ? `Sales · ${periodName.toLowerCase()}`
+        : 'Sales in range';
+  const trend = data.trend ?? data.last7Days;
+  const unit = data.trendUnit ?? 'day';
+  const chartTitle = oneDay
+    ? isToday
+      ? 'Last 7 days'
+      : `7 days to ${shortDay(to)}`
+    : unit === 'month'
+      ? 'Sales by month'
+      : unit === 'week'
+        ? 'Sales by week'
+        : 'Sales by day';
+  const bucketLabel = (d: (typeof trend)[number]) =>
+    unit === 'month' ? format(parseISO(d.date), 'MMM yy') : trend.length <= 7 ? format(parseISO(d.date), 'EEE dd') : shortDay(d.date);
+  const bucketRange = (d: (typeof trend)[number]) => (d.to && d.to !== d.date ? rangeText(d.date, d.to) : formatDate(d.date));
 
   const chartOptions: ApexOptions = {
     chart: { type: 'bar', toolbar: { show: false }, fontFamily: 'Inter, sans-serif' },
@@ -91,15 +164,17 @@ const Dashboard = () => {
     dataLabels: { enabled: false },
     grid: { borderColor: '#E2E8F0', strokeDashArray: 4 },
     xaxis: {
-      categories: data.last7Days.map((d) => format(parseISO(d.date), 'EEE dd')),
+      categories: trend.map(bucketLabel),
       axisBorder: { show: false },
       axisTicks: { show: false },
+      labels: { rotate: -45, hideOverlappingLabels: true },
+      tickAmount: trend.length > 16 ? 10 : undefined,
     },
     yaxis: { labels: { formatter: (v) => `Rs ${Math.round(v).toLocaleString()}` } },
     tooltip: {
+      x: { formatter: (_v, opts) => bucketRange(trend[opts?.dataPointIndex ?? 0] ?? trend[0]) },
       y: {
-        formatter: (v, opts) =>
-          `${formatMoney(v)} · ${data.last7Days[opts?.dataPointIndex ?? 0]?.count ?? 0} sale(s)`,
+        formatter: (v, opts) => `${formatMoney(v)} · ${trend[opts?.dataPointIndex ?? 0]?.count ?? 0} sale(s)`,
       },
     },
   };
@@ -108,26 +183,62 @@ const Dashboard = () => {
     <>
       <Breadcrumb
         pageName="Dashboard"
-        subtitle="Daily sales, stock and expiry overview"
+        subtitle={`Sales for ${rangeText(from, to)} · stock and expiry as of today`}
         actions={
           <>
-            <input
-              type="date"
-              className="input w-auto"
-              value={date}
-              max={todayISO()}
-              onChange={(e) => e.target.value && setDate(e.target.value)}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex overflow-hidden rounded-md border border-stroke bg-white dark:border-strokedark dark:bg-boxdark" role="group" aria-label="Sales period">
+                {PRESETS.map((p) => (
+                  <button
+                    key={p.key}
+                    type="button"
+                    aria-pressed={preset === p.key}
+                    onClick={() => choose(p.key)}
+                    className={`border-r border-stroke px-3 py-2 text-sm font-medium last:border-r-0 dark:border-strokedark ${
+                      preset === p.key ? 'bg-primary text-white' : 'text-body hover:bg-gray dark:hover:bg-meta-4'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              {preset === 'custom' && (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="date"
+                    aria-label="From"
+                    className="input w-auto"
+                    value={draft[0]}
+                    max={draft[1] || todayISO()}
+                    onChange={(e) => editDraft(0, e.target.value)}
+                  />
+                  <span className="text-body">–</span>
+                  <input
+                    type="date"
+                    aria-label="To"
+                    className="input w-auto"
+                    value={draft[1]}
+                    min={draft[0]}
+                    max={todayISO()}
+                    onChange={(e) => editDraft(1, e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
             <Link to="/sales/new" className="btn-primary">New sale</Link>
           </>
         }
       />
 
-      <div className={`grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4 ${loading ? 'opacity-60' : ''}`}>
+      <div className={`grid grid-cols-1 gap-4 md:grid-cols-2 ${isAdmin ? 'xl:grid-cols-4' : 'xl:grid-cols-3'} ${loading ? 'opacity-60' : ''}`}>
         <CardDataStats
-          title={`${dayLabel} sales`}
-          total={formatMoney(data.salesTotal)}
-          hint={`${data.salesCount} completed sale(s)`}
+          title={salesTitle}
+          total={formatMoney(data.salesTotal - (data.returnsTotal ?? 0))}
+          hint={
+            data.returnsCount
+              ? `${data.salesCount} sale(s) · ${formatMoney(data.returnsTotal)} refunded on ${data.returnsCount} return(s)`
+              : `${data.salesCount} completed sale(s)`
+          }
           icon={<BanknotesIcon className="h-6 w-6" />}
         />
         <CardDataStats
@@ -144,29 +255,37 @@ const Dashboard = () => {
           icon={<ExclamationTriangleIcon className="h-6 w-6" />}
           tone="warning"
         />
-        <CardDataStats
-          title="Pending work"
-          total={data.pendingRequests + data.orderedRequests}
-          hint={
-            <>
-              <Link to="/purchase-requests" className="hover:text-primary">{data.pendingRequests} purchase request(s) to order</Link>
-              {' · '}
-              <Link to="/purchase-requests" className="hover:text-primary">{data.orderedRequests} awaiting delivery</Link>
-            </>
-          }
-          icon={<ClipboardDocumentListIcon className="h-6 w-6" />}
-          tone="danger"
-        />
+        {isAdmin && (
+          <CardDataStats
+            title="Pending work"
+            total={data.pendingRequests + data.orderedRequests}
+            hint={
+              <>
+                <Link to="/purchase-requests" className="hover:text-primary">{data.pendingRequests} purchase request(s) to order</Link>
+                {' · '}
+                <Link to="/purchase-requests" className="hover:text-primary">{data.orderedRequests} awaiting delivery</Link>
+              </>
+            }
+            icon={<ClipboardDocumentListIcon className="h-6 w-6" />}
+            tone="danger"
+          />
+        )}
       </div>
 
       <div className="mt-6 grid grid-cols-1 gap-6 xl:grid-cols-5">
         <div className="card xl:col-span-3">
           <div className="card-header">
-            <h3 className="card-title">Sales on {formatDate(date)}</h3>
+            <h3 className="card-title">{oneDay ? `Sales on ${formatDate(to)}` : `Sales · ${rangeText(from, to)}`}</h3>
             <span className="text-sm text-body">{data.salesCount} invoice(s) · {formatMoney(data.salesTotal)}</span>
           </div>
+          {data.salesLimited && (
+            <p className="border-b border-stroke px-4 py-2 text-xs text-body dark:border-strokedark">
+              Showing the newest {data.sales.length} of {data.salesCount}.{' '}
+              <Link to="/sales" className="text-primary">See them all in Sales &amp; Invoices</Link>
+            </p>
+          )}
           {data.sales.length === 0 ? (
-            <EmptyState text="No sales on this day" />
+            <EmptyState text={oneDay ? 'No sales on this day' : 'No sales in this period'} />
           ) : (
             <div className="max-h-96 overflow-y-auto">
               <table className="table-simple">
@@ -174,7 +293,7 @@ const Dashboard = () => {
                   <tr>
                     <th>Invoice</th>
                     <th>Patient</th>
-                    <th>Time</th>
+                    <th>{oneDay ? 'Time' : 'Date'}</th>
                     <th>Type</th>
                     <th className="text-right">Total</th>
                   </tr>
@@ -188,7 +307,9 @@ const Dashboard = () => {
                     >
                       <td className="font-medium text-primary">{s.invoiceNo}</td>
                       <td>{s.patient?.name ?? <span className="text-bodydark2">Walk-in</span>}</td>
-                      <td>{format(parseISO(s.createdAt), 'hh:mm a')}</td>
+                      <td className="whitespace-nowrap">
+                        {oneDay ? format(parseISO(s.createdAt), 'hh:mm a') : format(parseISO(s.createdAt), 'dd MMM, hh:mm a')}
+                      </td>
                       <td>
                         {s.type === 'doctor_order' ? (
                           <span className="badge bg-meta-5/10 text-meta-5">Doctor order</span>
@@ -207,14 +328,14 @@ const Dashboard = () => {
 
         <div className="card xl:col-span-2">
           <div className="card-header">
-            <h3 className="card-title">Last 7 days</h3>
+            <h3 className="card-title">{chartTitle}</h3>
           </div>
           <div className="p-3">
             <ReactApexChart
               type="bar"
               height={300}
               options={chartOptions}
-              series={[{ name: 'Sales', data: data.last7Days.map((d) => d.total) }]}
+              series={[{ name: 'Sales', data: trend.map((d) => d.total) }]}
             />
           </div>
         </div>

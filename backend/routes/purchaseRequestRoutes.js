@@ -5,7 +5,8 @@ const allowRoles = require("../middleware/roleMiddleware");
 
 const router = express.Router();
 router.use(verifyToken);
-const STAFF = allowRoles("admin", "pharmacist");
+// Purchase requests are the admin's job; doctors read their own.
+const STAFF = allowRoles("admin");
 
 /**
  * @swagger
@@ -16,15 +17,17 @@ const STAFF = allowRoles("admin", "pharmacist");
  *     security: [{ x-auth-token: [] }]
  * /purchase-requests:
  *   get:
- *     summary: Purchase requests. Doctors get only their own.
+ *     summary: Purchase requests. Doctors get only their own; vendors only those ordered from them, without doctor or sales details.
  *     tags: [Purchase requests]
  *     security: [{ x-auth-token: [] }]
  *     parameters:
  *       - { in: query, name: doctorId, schema: { type: string } }
- *       - { in: query, name: status, schema: { type: string, enum: [pending, ordered, received, cancelled] } }
+ *       - { in: query, name: status, schema: { type: string, enum: [pending, approved, ordered, accepted, dispatched, received, cancelled] } }
+ *       - { in: query, name: source, schema: { type: string, enum: [staff, doctor] } }
+ *       - { in: query, name: payment, schema: { type: string, enum: [pending, paid] } }
  *       - { in: query, name: search, schema: { type: string } }
  *   post:
- *     summary: Create a purchase request from a doctor's sales (pharmacy staff)
+ *     summary: Create a purchase request from a doctor's sales (doctorId, from, to), or, without doctorId, an order by hand sent straight to a vendor (vendorId; an item may be newMedicine with name, company, formula, strength, dosageForm and quantity, added to the inventory when received). Admin; a doctor can create one only in their own name
  *     tags: [Purchase requests]
  *     security: [{ x-auth-token: [] }]
  *     requestBody:
@@ -48,15 +51,24 @@ const STAFF = allowRoles("admin", "pharmacist");
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
  * /purchase-requests/{id}/status:
  *   put:
- *     summary: pending -> ordered -> received, or cancelled (pharmacy staff)
+ *     summary: Vendor order pending -> ordered (vendorId, admin) -> accepted (vendor) -> dispatched (vendor; bill [{ medicineId, unitPrice }]) -> received (admin; paid true or the payment stays pending; the bill prices become the purchase cost, prices [{ medicineId, salePrice }] and updateStock optional), or cancelled. Doctor request pending -> approved -> received, or cancelled (admin only)
+ *     tags: [Purchase requests]
+ *     security: [{ x-auth-token: [] }]
+ *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+ * /purchase-requests/{id}/payment:
+ *   put:
+ *     summary: Mark a received vendor order's bill paid (admin). Body paid true
  *     tags: [Purchase requests]
  *     security: [{ x-auth-token: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
  */
 router.get("/doctors", STAFF, purchaseRequestController.doctors);
-router.get("/", allowRoles("admin", "pharmacist", "doctor"), purchaseRequestController.list);
-router.post("/", STAFF, purchaseRequestController.create);
-router.get("/:id", allowRoles("admin", "pharmacist", "doctor"), purchaseRequestController.get);
-router.put("/:id/status", STAFF, purchaseRequestController.updateStatus);
+router.get("/", allowRoles("admin", "doctor", "vendor"), purchaseRequestController.list);
+// Doctors may request too, only in their own name.
+router.post("/", allowRoles("admin", "doctor"), purchaseRequestController.create);
+router.get("/:id", allowRoles("admin", "doctor", "vendor"), purchaseRequestController.get);
+// A vendor may only accept, then dispatch, an order sent to them.
+router.put("/:id/status", allowRoles("admin", "vendor"), purchaseRequestController.updateStatus);
+router.put("/:id/payment", STAFF, purchaseRequestController.markPaid);
 
 module.exports = router;

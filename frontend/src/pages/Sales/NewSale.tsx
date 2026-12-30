@@ -1,25 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { toast } from 'react-toastify';
-import { MagnifyingGlassIcon, TrashIcon } from '@heroicons/react/24/outline';
+import { ArrowUturnLeftIcon, BanknotesIcon, MagnifyingGlassIcon, TrashIcon } from '@heroicons/react/24/outline';
 import InvoiceSheet from '../../components/InvoiceSheet';
 import KeyCombobox from '../../components/KeyCombobox';
 import Modal from '../../components/Dialog/Modal';
 import PatientDialog from '../../components/Dialog/PatientDialog';
+import ReturnDialog from './ReturnDialog';
+import ShiftDialog from './ShiftDialog';
+import StartShift from './StartShift';
+import { getDrawer } from '../../services/drawer';
+import useStore from '../../store/store';
+import { PAYMENT_METHOD, PAYMENT_METHODS, SHIFT, methodOf } from '../../constants';
 import useDebounce from '../../hooks/useDebounce';
-import { createSale } from '../../services/sales';
+import { createSale, getNextInvoiceNo } from '../../services/sales';
 import { getMedicine, getMedicines } from '../../services/medicines';
 import { getPatientHistory, getPatients } from '../../services/patients';
 import { getDoctors } from '../../services/users';
 import { formatMoney, medicineLabel, newRequestId } from '../../utils/common';
-import type { Medicine, Patient, Sale, User } from '../../types';
+import type { Medicine, Patient, PaymentMethod, Sale, User } from '../../types';
 
 // Point-of-sale screen, built to be used from the keyboard alone.
 //
 //   F2 medicine search · type, ↑/↓, Enter adds · "3*pana" adds 3
 //   empty search: ↑/↓ pick a line, + / − quantity, * edit quantity, Del remove
 //   F4 doctor · F8 patient · Enter on empty search or F10: pay
-//   payment: type cash, Enter · the bill prints by itself (Auto print)
+//   payment: pick the method (C cash, K card, E Easypaisa, J JazzCash, B bank), type cash or Txn no., Enter · the bill prints by itself (Auto print)
 //   done: Enter new sale, P print again
 
 type Line = { medicine: Medicine; qty: string };
@@ -36,17 +42,21 @@ const parseQuery = (q: string) => {
 };
 
 const SHORTCUTS: [string, string][] = [
-  ['F2', 'Medicine search'],
-  ['↑ ↓  Enter', 'Pick and add a medicine'],
-  ['3*pan', 'Add 3 at once'],
-  ['↑ ↓', 'Pick a line (empty search)'],
-  ['+  −', 'Change its quantity'],
-  ['*', 'Type its quantity'],
-  ['Del', 'Remove the line'],
+  // Short labels: they sit as chips in the side panel.
+  ['F2', 'Search'],
+  ['↑ ↓ Enter', 'Add medicine'],
+  ['3*pan', 'Add 3'],
+  ['↑ ↓', 'Pick line (empty search)'],
+  ['+ −', 'Quantity'],
+  ['*', 'Type quantity'],
+  ['Del', 'Remove line'],
   ['F4', 'Doctor'],
   ['F8', 'Patient'],
-  ['Enter / F10', 'Pay (empty search)'],
-  ['Esc', 'Clear search / back'],
+  ['Enter / F10', 'Pay'],
+  ['F6', 'Return'],
+  ['F9', 'Shift / drawer'],
+  ['Esc', 'Clear / back'],
+  ['Ctrl+B', 'Sidebar'],
 ];
 
 const NewSale = () => {
@@ -61,8 +71,26 @@ const NewSale = () => {
   const [doctors, setDoctors] = useState<User[]>([]);
   const [patient, setPatient] = useState<Patient | null>(null);
   const [newPatientName, setNewPatientName] = useState<string | null>(null);
+  const [returnOpen, setReturnOpen] = useState(false);
+  // Who is at the counter.
+  const me = useStore((s) => s.userDetails);
+  // The open shift and its drawer (shared with the header). Sales happen only
+  // in an open shift: the pharmacist's own, or any shift for an admin.
+  const drawer = useStore((s) => s.shift);
+  const setDrawer = useStore((s) => s.setShift);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const loadDrawer = () => getDrawer().then((res) => res.success && setDrawer(res.data));
+  const canWork = !!drawer && (me?.role === 'admin' || drawer.openedBy.id === me?.id);
+  // The number this sale should get; the real one comes back when it is saved.
+  const [nextInvoiceNo, setNextInvoiceNo] = useState('');
+  const loadNextInvoiceNo = () =>
+    getNextInvoiceNo().then((res) => res.success && setNextInvoiceNo(res.data.invoiceNo));
   const [payOpen, setPayOpen] = useState(false);
   const [cash, setCash] = useState('');
+  const [method, setMethod] = useState<PaymentMethod>('cash');
+  const [payRef, setPayRef] = useState('');
+  const cashInputRef = useRef<HTMLInputElement>(null);
+  const refInputRef = useRef<HTMLInputElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const [done, setDone] = useState<{ sale: Sale; cash: number | null } | null>(
     null,
@@ -76,6 +104,7 @@ const NewSale = () => {
   const doctorRef = useRef<HTMLInputElement>(null);
   const patientRef = useRef<HTMLInputElement>(null);
   const qtyRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const rowRefs = useRef<(HTMLTableRowElement | null)[]>([]);
 
   const { qty: prefixQty, text } = parseQuery(query);
   const debounced = useDebounce(text, 150);
@@ -84,6 +113,8 @@ const NewSale = () => {
 
   useEffect(() => {
     getDoctors().then((res) => res.success && setDoctors(res.data));
+    loadNextInvoiceNo();
+    loadDrawer();
     focusSearch();
   }, []);
 
@@ -157,7 +188,14 @@ const NewSale = () => {
   const bump = (idx: number, by: number) => {
     const l = cart[idx];
     if (!l) return;
-    setQty(idx, String(Math.max(1, (qtyOf(l) || 0) + by)));
+    const max = l.medicine.availableQty;
+    const next = Math.max(1, (qtyOf(l) || 0) + by);
+    if (by > 0 && next > max) {
+      toast.info(`Only ${max} of ${l.medicine.name} in stock`, { toastId: 'stock-max' });
+      setQty(idx, String(max));
+      return;
+    }
+    setQty(idx, String(next));
   };
 
   const removeLine = (idx: number) => {
@@ -193,12 +231,21 @@ const NewSale = () => {
       return;
     }
     setCash('');
+    setMethod('cash');
+    setPayRef('');
+    // Another counter may have used the number meanwhile.
+    loadNextInvoiceNo();
     setPayOpen(true);
   };
 
   const cashNum = cash.trim() === '' ? null : Number(cash);
+  const isCash = method === 'cash';
   const cashBad =
-    cashNum !== null && (!Number.isFinite(cashNum) || cashNum < total);
+    isCash && cashNum !== null && (!Number.isFinite(cashNum) || cashNum < total);
+  const pickMethod = (m: PaymentMethod) => {
+    setMethod(m);
+    setTimeout(() => (m === 'cash' ? cashInputRef : refInputRef).current?.focus(), 0);
+  };
 
   const submit = async () => {
     if (submitting || cashBad) return;
@@ -210,6 +257,9 @@ const NewSale = () => {
         medicineId: l.medicine.id,
         quantity: qtyOf(l),
       })),
+      paymentMethod: method,
+      cashReceived: isCash ? cashNum : null,
+      paymentRef: isCash ? undefined : payRef,
       clientRequestId: requestId.current,
     });
     setSubmitting(false);
@@ -221,10 +271,12 @@ const NewSale = () => {
       return;
     }
     requestId.current = newRequestId();
-    setDone({ sale: res.data, cash: cashNum });
+    setDone({ sale: res.data, cash: isCash ? cashNum : null });
+    loadDrawer();
   };
 
   const newSale = () => {
+    loadNextInvoiceNo();
     setDone(null);
     setCart([]);
     setSelected(0);
@@ -257,8 +309,15 @@ const NewSale = () => {
   // Screen-wide keys; dialogs handle their own.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (payOpen || done || newPatientName !== null) return;
-      if (e.key === 'F2') {
+      if (payOpen || done || newPatientName !== null || returnOpen || drawerOpen) return;
+      if (!canWork) return; // the start-shift panel handles its own keys
+      if (e.key === 'F9') {
+        e.preventDefault();
+        setDrawerOpen(true);
+      } else if (e.key === 'F6') {
+        e.preventDefault();
+        setReturnOpen(true);
+      } else if (e.key === 'F2') {
         e.preventDefault();
         searchRef.current?.focus();
       } else if (e.key === 'F4') {
@@ -349,9 +408,14 @@ const NewSale = () => {
       }
     };
 
+  // The cart scrolls inside its panel: keep the selected line in view.
+  useEffect(() => {
+    rowRefs.current[selected]?.scrollIntoView({ block: 'nearest' });
+  }, [selected, cart.length]);
+
   // ---- view -----------------------------------------------------------------
 
-  const change = cashNum !== null && !cashBad ? cashNum - total : null;
+  const change = isCash && cashNum !== null && !cashBad ? cashNum - total : null;
 
   return (
     <>
@@ -360,22 +424,70 @@ const NewSale = () => {
           <InvoiceSheet sale={done.sale} />
         </div>
       )}
-      <div className="no-print">
-        <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+      {/* Large screens: fills the screen like a till; only the cart and the
+          side panel scroll inside. */}
+      <div className="no-print flex flex-col xl:h-full">
+        <div className="mb-3 flex shrink-0 flex-wrap items-end justify-between gap-3">
           <div>
-            <h2 className="text-title-md2 font-semibold text-black dark:text-white">
+            <h2 className="text-xl font-semibold text-black dark:text-white">
               New Sale
             </h2>
             <p className="text-sm text-body">
               Keyboard point of sale — shortcuts on the right
             </p>
           </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="rounded-lg border border-stroke bg-white px-4 py-2 text-sm dark:border-strokedark dark:bg-boxdark">
+              <span className="text-body">At the counter: </span>
+              <span className="font-semibold text-black dark:text-white">
+                {me?.name}
+              </span>
+              {drawer && (
+                <span className={`badge ml-2 ${SHIFT[drawer.shift].className}`}>
+                  {SHIFT[drawer.shift].label}
+                  {drawer.openedBy.id !== me?.id ? ` · ${drawer.openedBy.name}` : ''}
+                </span>
+              )}
+            </div>
+            {canWork && (
+              <>
+                <button
+                  className="btn-outline"
+                  tabIndex={-1}
+                  onClick={() => setDrawerOpen(true)}
+                  title="Drawer balance, cash in / out and closing the shift"
+                >
+                  <BanknotesIcon className="h-4 w-4" />
+                  Drawer {formatMoney(drawer!.summary.expectedCash)} · Close shift
+                  <kbd className="kbd ml-1">F9</kbd>
+                </button>
+                <button
+                  className="btn-outline"
+                  tabIndex={-1}
+                  onClick={() => setReturnOpen(true)}
+                >
+                  <ArrowUturnLeftIcon className="h-4 w-4" /> Return{' '}
+                  <kbd className="kbd ml-1">F6</kbd>
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-          <div className="flex flex-col gap-5 xl:col-span-2">
+        {drawer === undefined ? null : !canWork ? (
+          <StartShift
+            open={drawer}
+            onStarted={(sh) => {
+              setDrawer(sh);
+              loadNextInvoiceNo();
+              focusSearch();
+            }}
+          />
+        ) : (
+        <div className="grid grid-cols-1 gap-4 xl:min-h-0 xl:flex-1 xl:grid-cols-3 xl:grid-rows-[minmax(0,1fr)]">
+          <div className="flex flex-col gap-4 xl:col-span-2 xl:min-h-0">
             {/* Medicine search */}
-            <div className="card relative p-4">
+            <div className="card relative shrink-0 p-4">
               <label className="label flex items-center justify-between">
                 <span>Medicine</span>
                 <kbd className="kbd">F2</kbd>
@@ -399,7 +511,7 @@ const NewSale = () => {
                 </p>
               )}
               {text && (
-                <ul className="absolute left-4 right-4 z-99 mt-1 max-h-[420px] overflow-y-auto rounded-lg border border-stroke bg-white shadow-default dark:border-strokedark dark:bg-boxdark">
+                <ul className="absolute left-4 right-4 z-99 mt-1 max-h-[55vh] overflow-y-auto rounded-lg border border-stroke bg-white shadow-default dark:border-strokedark dark:bg-boxdark">
                   {searching && results.length === 0 ? (
                     <li className="px-4 py-3 text-sm text-body">Searching…</li>
                   ) : results.length === 0 ? (
@@ -458,24 +570,36 @@ const NewSale = () => {
             </div>
 
             {/* Cart */}
-            <div className="card">
+            <div className="card flex flex-col xl:min-h-0 xl:flex-1">
+              <div className="flex shrink-0 items-center justify-between border-b border-stroke px-4 py-2.5 text-sm dark:border-strokedark">
+                <span>
+                  <span className="text-body">Invoice </span>
+                  <span className="font-semibold text-black dark:text-white">
+                    {nextInvoiceNo || '…'}
+                  </span>
+                </span>
+                <span className="text-body">
+                  {cart.length} item(s) · {units} unit(s)
+                </span>
+              </div>
               {cart.length === 0 ? (
                 <div className="px-5 py-14 text-center text-sm text-body">
                   Type a medicine name and press{' '}
                   <kbd className="kbd">Enter</kbd> to add it.
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="table-simple">
-                    <thead>
+                <div className="overflow-auto xl:min-h-0 xl:flex-1">
+                  {/* Fixed widths: changing a quantity must not move the row */}
+                  <table className="table-simple min-w-[640px] table-fixed tabular-nums">
+                    <thead className="sticky top-0 z-1">
                       <tr>
-                        <th className="w-10">#</th>
+                        <th className="w-10 !px-3">#</th>
                         <th>Medicine</th>
-                        <th className="text-right">In stock</th>
-                        <th className="text-right">Price</th>
-                        <th className="w-28">Qty</th>
-                        <th className="text-right">Total</th>
-                        <th className="w-10"></th>
+                        <th className="w-20 !px-3 text-right">Stock</th>
+                        <th className="w-24 !px-3 text-right">Price</th>
+                        <th className="w-24 !px-3">Qty</th>
+                        <th className="w-28 !px-3 text-right">Total</th>
+                        <th className="w-10 !px-2"></th>
                       </tr>
                     </thead>
                     <tbody>
@@ -484,6 +608,7 @@ const NewSale = () => {
                         return (
                           <tr
                             key={l.medicine.id}
+                            ref={(el) => (rowRefs.current[i] = el)}
                             className={
                               i === selected
                                 ? 'bg-primary-light/50 dark:bg-meta-4'
@@ -501,17 +626,17 @@ const NewSale = () => {
                               {i + 1}
                             </td>
                             <td>
-                              <span className="font-medium text-black dark:text-white">
+                              <span className="block truncate font-medium text-black dark:text-white">
                                 {medicineLabel(l.medicine)}
                               </span>
-                              <span className="block text-xs text-body">
+                              <span className="block truncate text-xs text-body">
                                 {l.medicine.formula} · {l.medicine.company}
                               </span>
                             </td>
                             <td className="text-right">
                               {l.medicine.availableQty}
                             </td>
-                            <td className="text-right">
+                            <td className="whitespace-nowrap !px-3 text-right">
                               {formatMoney(l.medicine.salePrice)}
                             </td>
                             <td>
@@ -522,17 +647,19 @@ const NewSale = () => {
                                 max={l.medicine.availableQty}
                                 className={`input py-1.5 ${err ? 'input-error' : ''}`}
                                 value={l.qty}
+                                title={err || undefined}
                                 onFocus={() => setSelected(i)}
                                 onChange={(e) => setQty(i, e.target.value)}
                                 onKeyDown={onQtyKey(i)}
                                 aria-label={`Quantity of ${l.medicine.name}`}
                               />
-                              {err && <p className="field-error">{err}</p>}
                             </td>
-                            <td className="text-right font-medium text-black dark:text-white">
-                              {err
-                                ? '—'
-                                : formatMoney(qtyOf(l) * l.medicine.salePrice)}
+                            {/* The error sits in the Total cell, so the row keeps its height */}
+                            <td
+                              className={`whitespace-nowrap !px-3 text-right font-medium ${err ? 'text-sm text-danger' : 'text-black dark:text-white'}`}
+                            >
+                              {err ||
+                                formatMoney(qtyOf(l) * l.medicine.salePrice)}
                             </td>
                             <td className="text-right">
                               <button
@@ -555,8 +682,8 @@ const NewSale = () => {
           </div>
 
           {/* Side panel */}
-          <div className="flex flex-col gap-5">
-            <div className="card flex flex-col gap-4 p-4">
+          <div className="flex flex-col gap-3 xl:min-h-0 xl:overflow-y-auto">
+            <div className="card flex flex-col gap-3 p-3.5">
               <KeyCombobox<User>
                 label="Doctor (prescription)"
                 shortcut="F4"
@@ -613,26 +740,22 @@ const NewSale = () => {
               />
             </div>
 
-            <div className="card p-4">
-              <div className="flex justify-between text-sm text-body">
-                <span>
-                  {cart.length} item(s) · {units} unit(s)
-                </span>
-              </div>
-              <div className="mt-2 flex items-baseline justify-between">
+            {/* Item and unit counts are shown above the cart. */}
+            <div className="card p-3.5">
+              <div className="flex items-baseline justify-between">
                 <span className="text-body">Total</span>
                 <span className="text-title-lg font-bold text-black dark:text-white">
                   {formatMoney(total)}
                 </span>
               </div>
               <button
-                className="btn-primary mt-4 w-full py-3 text-base"
+                className="btn-primary mt-3 w-full py-3 text-base"
                 onClick={openPay}
                 disabled={cart.length === 0}
               >
                 Pay <kbd className="kbd ml-2">F10</kbd>
               </button>
-              <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm text-body">
+              <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-sm text-body">
                 <input
                   type="checkbox"
                   tabIndex={-1}
@@ -640,27 +763,28 @@ const NewSale = () => {
                   checked={autoPrint}
                   onChange={(e) => toggleAutoPrint(e.target.checked)}
                 />
-                Print the bill automatically after each sale
+                Print the bill after each sale
               </label>
             </div>
 
-            <div className="card p-4">
-              <h3 className="mb-3 text-sm font-semibold text-black dark:text-white">
+            <div className="card p-3.5">
+              <h3 className="mb-2 text-sm font-semibold text-black dark:text-white">
                 Keyboard
               </h3>
-              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-xs">
+              <dl className="flex flex-wrap gap-x-3 gap-y-1.5 text-xs">
                 {SHORTCUTS.map(([k, v]) => (
-                  <div key={k + v} className="contents">
+                  <div key={k + v} className="flex items-center gap-1.5">
                     <dt>
                       <kbd className="kbd">{k}</kbd>
                     </dt>
-                    <dd className="self-center text-body">{v}</dd>
+                    <dd className="text-body">{v}</dd>
                   </div>
                 ))}
               </dl>
             </div>
           </div>
         </div>
+        )}
       </div>
 
       {/* Payment */}
@@ -679,6 +803,18 @@ const NewSale = () => {
             e.preventDefault();
             submit();
           }}
+          onKeyDown={(e) => {
+            // C / K / E / J / B pick the method. In the reference box a plain
+            // letter switches only while the box is empty; once something is
+            // typed, letters go into the box and Alt+letter still switches.
+            if (e.ctrlKey || e.metaKey) return;
+            if (e.target === refInputRef.current && !e.altKey && payRef !== '') return;
+            const m = PAYMENT_METHODS.find((x) => PAYMENT_METHOD[x].key === e.key.toUpperCase());
+            if (m) {
+              e.preventDefault();
+              pickMethod(m);
+            }
+          }}
         >
           <div className="flex items-baseline justify-between">
             <span className="text-body">Total</span>
@@ -691,28 +827,76 @@ const NewSale = () => {
             {patient ? ` · ${patient.name}` : ''}
           </div>
           <div>
-            <label className="label">Cash received (optional)</label>
-            <input
-              autoFocus
-              type="number"
-              min={0}
-              step="any"
-              className={`input py-3 text-lg ${cashBad ? 'input-error' : ''}`}
-              value={cash}
-              placeholder={String(total)}
-              onChange={(e) => setCash(e.target.value)}
-            />
-            {cashBad ? (
-              <p className="field-error">Less than the total</p>
-            ) : change !== null ? (
-              <p className="mt-2 text-lg font-semibold text-success">
-                Change: {formatMoney(change)}
-              </p>
+            <label className="label">Payment method</label>
+            <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+              {PAYMENT_METHODS.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  tabIndex={-1}
+                  aria-pressed={method === m}
+                  onClick={() => pickMethod(m)}
+                  className={`flex flex-col items-center gap-1 rounded-lg border-2 px-1 py-2 text-xs font-semibold ${
+                    method === m
+                      ? 'border-primary bg-primary-light/50 text-primary-dark'
+                      : 'border-stroke text-body hover:border-primary/50 dark:border-strokedark'
+                  }`}
+                >
+                  {PAYMENT_METHOD[m].label}
+                  <kbd className="kbd">{PAYMENT_METHOD[m].key}</kbd>
+                </button>
+              ))}
+            </div>
+          </div>
+          {/* One fixed-size block for every method: the label, the input and
+              the hint line keep their height, so switching to or from cash
+              does not move the field or resize the (centered) dialog. */}
+          <div>
+            <label className="label truncate">
+              {isCash
+                ? 'Cash received (optional)'
+                : `${PAYMENT_METHOD[method].label} transaction / reference no. (optional)`}
+            </label>
+            {isCash ? (
+              <input
+                key="cash"
+                ref={cashInputRef}
+                autoFocus
+                type="number"
+                min={0}
+                step="any"
+                className={`input h-14 py-3 text-lg ${cashBad ? 'input-error' : ''}`}
+                value={cash}
+                placeholder={String(total)}
+                onChange={(e) => setCash(e.target.value)}
+              />
             ) : (
-              <p className="mt-1 text-xs text-body">
-                Leave empty for exact amount
-              </p>
+              <input
+                key="ref"
+                ref={refInputRef}
+                autoFocus
+                className="input h-14 py-3 text-lg"
+                maxLength={60}
+                value={payRef}
+                onChange={(e) => setPayRef(e.target.value)}
+                placeholder="e.g. TID or last 4 digits"
+              />
             )}
+            <div className="mt-1 flex h-7 items-center overflow-hidden whitespace-nowrap">
+              {!isCash ? (
+                <p className="text-xs text-body">
+                  Not counted in the cash drawer · C for cash (Alt+C once typed)
+                </p>
+              ) : cashBad ? (
+                <p className="text-sm font-medium text-danger">Less than the total</p>
+              ) : change !== null ? (
+                <p className="text-lg font-semibold text-success">
+                  Change: {formatMoney(change)}
+                </p>
+              ) : (
+                <p className="text-xs text-body">Leave empty for exact amount</p>
+              )}
+            </div>
           </div>
           <div className="flex justify-end gap-3">
             <button
@@ -760,6 +944,10 @@ const NewSale = () => {
               <p className="mt-2 text-title-md font-bold text-black dark:text-white">
                 {formatMoney(done.sale.grandTotal)}
               </p>
+              <p className="mt-1 text-sm text-body">
+                Paid by {PAYMENT_METHOD[methodOf(done.sale.payment)].label}
+                {done.sale.payment?.reference ? ` · ${done.sale.payment.reference}` : ''}
+              </p>
               {done.cash !== null && (
                 <p className="mt-1 text-lg font-semibold text-success">
                   Change {formatMoney(done.cash - done.sale.grandTotal)}
@@ -788,6 +976,24 @@ const NewSale = () => {
           </div>
         )}
       </Modal>
+
+      <ReturnDialog
+        isOpen={returnOpen}
+        close={() => {
+          setReturnOpen(false);
+          loadDrawer();
+          focusSearch();
+        }}
+      />
+
+      <ShiftDialog
+        isOpen={drawerOpen}
+        close={() => {
+          setDrawerOpen(false);
+          focusSearch();
+        }}
+        onChanged={setDrawer}
+      />
 
       <PatientDialog
         isOpen={newPatientName !== null}

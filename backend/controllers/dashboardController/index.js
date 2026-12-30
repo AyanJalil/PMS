@@ -1,4 +1,4 @@
-const { format, parseISO, subDays } = require("date-fns");
+const { addDays, addMonths, differenceInCalendarDays, format, parseISO, startOfMonth, subDays } = require("date-fns");
 const Medicine = require("../../models/Medicine");
 const Sale = require("../../models/Sale");
 const PurchaseRequest = require("../../models/PurchaseRequest");
@@ -8,23 +8,59 @@ const { dayRange, daysUntil, isExpired, localDay, today } = require("../../helpe
 const { round2, withStock } = require("../../helpers/stock");
 const { str } = require("../../helpers/validate");
 
-// GET /dashboard/summary?date=yyyy-MM-dd
-exports.summary = async (req, res) => {
-  const date = str(req.query.date) || today();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) invalid("Date is not valid");
-  const t = today();
-  const weekStart = format(subDays(parseISO(date), 6), "yyyy-MM-dd");
-  const [dayStart, dayEnd] = dayRange(date);
-  const [rangeStart] = dayRange(weekStart);
+const YMD = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_DAYS = 731; // two years
+const SALES_LIST_LIMIT = 200;
 
-  const [medsRaw, weekSales, pendingRequests, orderedRequests] = await Promise.all([
+/**
+ * Chart buckets for the period: days up to a month, weeks up to 6 months, then months.
+ * A single-day period still shows the 7 days ending on it.
+ */
+const buckets = (from, to) => {
+  const days = differenceInCalendarDays(parseISO(to), parseISO(from)) + 1;
+  if (days === 1) from = format(subDays(parseISO(to), 6), "yyyy-MM-dd");
+  const span = days === 1 ? 7 : days;
+  const unit = span <= 31 ? "day" : span <= 186 ? "week" : "month";
+  const out = [];
+  let cur = parseISO(from);
+  const last = parseISO(to);
+  while (cur <= last) {
+    let next = unit === "day" ? addDays(cur, 1) : unit === "week" ? addDays(cur, 7) : startOfMonth(addMonths(cur, 1));
+    const endDay = format(subDays(next > last ? addDays(last, 1) : next, 1), "yyyy-MM-dd");
+    out.push({ date: format(cur, "yyyy-MM-dd"), to: endDay });
+    cur = next;
+  }
+  return { unit, list: out, from };
+};
+
+// GET /dashboard/summary?from=yyyy-MM-dd&to=yyyy-MM-dd  (or ?date= for one day)
+exports.summary = async (req, res) => {
+  const date = str(req.query.date);
+  let from = str(req.query.from) || date || today();
+  let to = str(req.query.to) || date || from;
+  if (!YMD.test(from) || !YMD.test(to)) invalid("Date is not valid");
+  if (from > to) [from, to] = [to, from];
+  const days = differenceInCalendarDays(parseISO(to), parseISO(from)) + 1;
+  if (days > MAX_DAYS) invalid("Pick a period of at most two years");
+  const t = today();
+  const chart = buckets(from, to);
+  const [periodStart, periodEnd] = dayRange(from, to);
+  const [rangeStart] = dayRange(chart.from);
+
+  const [medsRaw, rangeSales, pendingRequests, orderedRequests, returnedSales] = await Promise.all([
     Medicine.find().lean(),
-    Sale.find({ createdAt: { $gte: rangeStart, $lte: dayEnd } }).sort({ createdAt: -1 }).lean(),
+    Sale.find({ createdAt: { $gte: rangeStart, $lte: periodEnd } }).sort({ createdAt: -1 }).lean(),
     PurchaseRequest.countDocuments({ ...PurchaseRequest.CURRENT, status: "pending" }),
-    PurchaseRequest.countDocuments({ ...PurchaseRequest.CURRENT, status: "ordered" }),
+    PurchaseRequest.countDocuments({ ...PurchaseRequest.CURRENT, status: { $in: ["approved", "ordered", "accepted", "dispatched"] } }),
+    Sale.find({ "returns.at": { $gte: rangeStart, $lte: periodEnd } }, { returns: 1 }).lean(),
   ]);
+  // Refunds are counted on the day they were given, whatever day the sale was.
+  const refunds = returnedSales
+    .flatMap((s) => s.returns)
+    .filter((r) => r.at >= rangeStart && r.at <= periodEnd);
+  const periodRefunds = refunds.filter((r) => r.at >= periodStart);
   const meds = medsRaw.map(withStock);
-  const sales = weekSales.filter((s) => s.createdAt >= dayStart);
+  const sales = rangeSales.filter((s) => s.createdAt >= periodStart);
 
   const expired = [];
   const nearExpiry = [];
@@ -46,17 +82,31 @@ exports.summary = async (req, res) => {
     }
   }
 
-  const last7Days = Array.from({ length: 7 }, (_, i) => {
-    const day = format(subDays(parseISO(date), 6 - i), "yyyy-MM-dd");
-    const daySales = weekSales.filter((s) => localDay(s.createdAt) === day);
-    return { date: day, total: round2(daySales.reduce((s, x) => s + x.grandTotal, 0)), count: daySales.length };
+  const inBucket = (d, k) => { const day = localDay(d); return day >= k.date && day <= k.to; };
+  const trend = chart.list.map((k) => {
+    const kSales = rangeSales.filter((s) => inBucket(s.createdAt, k));
+    const refunded = refunds.filter((r) => inBucket(r.at, k)).reduce((s, r) => s + r.refund, 0);
+    return {
+      date: k.date,
+      to: k.to,
+      total: round2(kSales.reduce((s, x) => s + x.grandTotal, 0) - refunded),
+      count: kSales.length,
+    };
   });
 
   return ok(res, {
-    date,
+    date: to,
+    from,
+    to,
+    days,
     salesTotal: round2(sales.reduce((s, x) => s + x.grandTotal, 0)),
     salesCount: sales.length,
-    sales,
+    // Refunds given in the period; net takings are salesTotal - returnsTotal.
+    returnsTotal: round2(periodRefunds.reduce((s, r) => s + r.refund, 0)),
+    returnsCount: periodRefunds.length,
+    // The newest sales only, for a long period; salesCount is the full count.
+    sales: sales.slice(0, SALES_LIST_LIMIT),
+    salesLimited: sales.length > SALES_LIST_LIMIT,
     totalMedicines: meds.length,
     inStockMedicines: meds.filter((m) => m.availableQty > 0).length,
     outOfStockMedicines: meds.filter((m) => m.availableQty === 0).length,
@@ -76,7 +126,9 @@ exports.summary = async (req, res) => {
     nearExpiry: nearExpiry.sort((a, b) => a.expiryDate.localeCompare(b.expiryDate)),
     orderedRequests, // ordered, waiting for delivery
     pendingRequests,
-    last7Days,
+    trend,
+    trendUnit: chart.unit,
+    last7Days: chart.unit === "day" ? trend.slice(-7) : [], // kept for older clients
   });
 };
 

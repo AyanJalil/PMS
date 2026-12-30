@@ -21,7 +21,7 @@ const batchStatus = (expiryDate: string, qty: number) => {
   return <span className="badge bg-success/15 text-success">OK</span>;
 };
 
-const REASON = { opening: 'Opening stock', receipt: 'Stock received', sale: 'Sold' };
+const REASON = { opening: 'Opening stock', receipt: 'Stock received', sale: 'Sold', return: 'Customer return' };
 
 const MedicineDetails = () => {
   const { id = '' } = useParams();

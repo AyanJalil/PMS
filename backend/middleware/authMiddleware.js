@@ -28,7 +28,13 @@ async function verifyToken(req, res, next) {
       return unauthorized(res);
     }
 
-    req.user = { id: user._id.toString(), _id: user._id, name: user.name, email: user.email, role: user.role };
+    req.user = {
+      id: user._id.toString(),
+      _id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+    };
     req.session = session;
 
     // Touch at most once a minute.

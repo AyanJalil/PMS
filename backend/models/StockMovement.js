@@ -7,10 +7,10 @@ const StockMovementSchema = new mongoose.Schema({
   at: { type: Date, default: Date.now },
   medicineId: { type: mongoose.Schema.Types.ObjectId, ref: "Medicine", required: true },
   batchNo: { type: String, required: true },
-  change: { type: Number, required: true }, // + received, - sold
-  reason: { type: String, enum: ["opening", "receipt", "sale"], required: true },
+  change: { type: Number, required: true }, // + received or returned, - sold
+  reason: { type: String, enum: ["opening", "receipt", "sale", "return"], required: true },
   refId: { type: mongoose.Schema.Types.ObjectId, ref: "Sale" },
-  refNo: String, // invoice number
+  refNo: String, // invoice number, or return number for a return
   note: String,
   by: { type: userRef, required: true },
 });

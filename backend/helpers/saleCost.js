@@ -32,18 +32,38 @@ async function withProfit(sales) {
           : l.quantity * (m?.purchaseCost ?? 0);
         costTotal = round2(costTotal);
       }
-      const profit = round2(l.lineTotal - costTotal);
+      // Profit counts only what the customer kept: returns are taken off.
+      const netTotal = round2(l.lineTotal - (l.returnedTotal ?? 0));
+      const returnedCost = l.returnedCost ?? 0;
+      const profit = round2(netTotal - (costTotal - returnedCost));
       return {
         ...l,
         unitCost: l.unitCost ?? round2(costTotal / l.quantity),
         costTotal,
+        returnedQty: l.returnedQty ?? 0,
+        returnedTotal: l.returnedTotal ?? 0,
+        returnedCost,
         profit,
-        margin: marginOf(profit, l.lineTotal),
+        margin: marginOf(profit, netTotal),
       };
     });
     const costTotal = round2(items.reduce((x, l) => x + l.costTotal, 0));
-    const profit = round2(s.grandTotal - costTotal);
-    return { ...s, items, costTotal, profit, margin: marginOf(profit, s.grandTotal), costEstimated: estimated };
+    const returnedTotal = s.returnedTotal ?? 0;
+    const returnedCost = s.returnedCost ?? 0;
+    const netTotal = round2(s.grandTotal - returnedTotal);
+    const profit = round2(netTotal - (costTotal - returnedCost));
+    return {
+      ...s,
+      items,
+      costTotal,
+      returns: s.returns ?? [],
+      returnedTotal,
+      returnedCost,
+      netTotal,
+      profit,
+      margin: marginOf(profit, netTotal),
+      costEstimated: estimated,
+    };
   });
   return Array.isArray(sales) ? out : out[0];
 }
@@ -52,7 +72,8 @@ module.exports = { withProfit, marginOf };
 
 /**
  * One row per medicine over the given sales (already through withProfit):
- * units sold, what they cost, what they sold for, profit and margin.
+ * units sold, what they cost, what they sold for, profit and margin. Returned
+ * units are taken off; a line returned in full is left out.
  */
 function byMedicine(sales) {
   const rows = new Map();
@@ -60,6 +81,8 @@ function byMedicine(sales) {
   for (const s of sales) {
     if (s.costEstimated) estimated = true;
     for (const l of s.items) {
+      const qty = l.quantity - (l.returnedQty ?? 0);
+      if (qty <= 0) continue;
       const id = l.medicineId.toString();
       const r =
         rows.get(id) ??
@@ -77,9 +100,9 @@ function byMedicine(sales) {
             sales: 0,
           })
           .get(id);
-      r.quantity += l.quantity;
-      r.costTotal += l.costTotal;
-      r.saleTotal += l.lineTotal;
+      r.quantity += qty;
+      r.costTotal += l.costTotal - (l.returnedCost ?? 0);
+      r.saleTotal += l.lineTotal - (l.returnedTotal ?? 0);
       r.sales += 1;
     }
   }

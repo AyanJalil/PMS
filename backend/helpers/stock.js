@@ -1,16 +1,16 @@
 // Everything that changes stock quantities lives here. Only a sale reduces
 // stock, and every sale goes through createSale().
-const { format } = require("date-fns");
 const Medicine = require("../models/Medicine");
 const Patient = require("../models/Patient");
 const User = require("../models/User");
 const Sale = require("../models/Sale");
 const StockMovement = require("../models/StockMovement");
 const { appConfig } = require("../configs/app.config");
-const { nextSeq, pad } = require("./counters");
+const { invoiceNoOf, nextSeq } = require("./counters");
 const { today, daysUntil, isExpired } = require("./dates");
 const { conflict, invalid, notFound } = require("./http");
-const { positiveInt, objectId } = require("./validate");
+const { positiveInt, objectId, str } = require("./validate");
+const { PAYMENT_METHODS } = require("../constants");
 
 const round2 = (n) => Math.round(n * 100) / 100;
 const costOf = (used) => used.reduce((s, u) => s + u.quantity * (u.purchaseCost ?? 0), 0);
@@ -103,7 +103,7 @@ function addToBatch(medicine, input, by, reason) {
  * Inside a transaction a failure rolls everything back; without one, the
  * decrements already made are put back before the error is rethrown.
  */
-async function createSale({ patientId, doctorId, items, by, at, session }) {
+async function createSale({ patientId, doctorId, items, by, at, session, cashReceived, paymentMethod, paymentRef }) {
   if (!Array.isArray(items) || items.length === 0) invalid("Add at least one medicine");
 
   const merged = new Map();
@@ -143,7 +143,7 @@ async function createSale({ patientId, doctorId, items, by, at, session }) {
   }
 
   const when = at ?? new Date();
-  const invoiceNo = `INV-${format(when, "yyMMdd")}-${pad(await nextSeq("invoice", session), 4)}`;
+  const invoiceNo = invoiceNoOf(await nextSeq("invoice", session));
   const sale = new Sale({
     invoiceNo,
     createdAt: when,
@@ -206,6 +206,21 @@ async function createSale({ patientId, doctorId, items, by, at, session }) {
     sale.items = lines;
     sale.grandTotal = round2(lines.reduce((s, l) => s + l.lineTotal, 0));
     sale.costTotal = round2(lines.reduce((s, l) => s + l.costTotal, 0));
+    const method = str(paymentMethod) || "cash";
+    if (!PAYMENT_METHODS.includes(method)) invalid("Choose cash, card, Easypaisa, JazzCash or bank transfer");
+    if (method === "cash") {
+      sale.payment = { method };
+      if (cashReceived != null && cashReceived !== "") {
+        const cash = Number(cashReceived);
+        if (!Number.isFinite(cash) || cash < sale.grandTotal)
+          invalid(`Cash received is less than the total (${sale.grandTotal.toFixed(2)})`);
+        sale.payment = { method, cash: round2(cash), change: round2(cash - sale.grandTotal) };
+      }
+    } else {
+      const reference = str(paymentRef);
+      if (reference.length > 60) invalid("Transaction / reference no. can be at most 60 characters");
+      sale.payment = { method, ...(reference ? { reference } : {}) };
+    }
     await sale.save({ session });
     await StockMovement.insertMany(movements, { session });
     return sale;

@@ -22,6 +22,8 @@ interface PurchaseRequestDialogProps {
   isOpen: boolean;
   close: () => void;
   doctor: { id: string; name: string };
+  // Doctors do not see stock levels.
+  showStock?: boolean;
   period: { from: string; to: string };
   lines: PurchaseRequestDraftLine[];
 }
@@ -29,7 +31,7 @@ interface PurchaseRequestDialogProps {
 type Row = PurchaseRequestDraftLine & { qty: string };
 
 // Review the medicines (quantity starts at what was sold) and save the request.
-const PurchaseRequestDialog = ({ isOpen, close, doctor, period, lines }: PurchaseRequestDialogProps) => {
+const PurchaseRequestDialog = ({ isOpen, close, doctor, period, lines, showStock = true }: PurchaseRequestDialogProps) => {
   const navigate = useNavigate();
   const location = useLocation();
   const [rows, setRows] = useState<Row[]>([]);
@@ -116,7 +118,7 @@ const PurchaseRequestDialog = ({ isOpen, close, doctor, period, lines }: Purchas
                   <th>Medicine</th>
                   <th>Company</th>
                   <th className="text-right">Sold</th>
-                  <th className="text-right">In stock</th>
+                  {showStock && <th className="text-right">In stock</th>}
                   <th className="w-32">Buy</th>
                   <th></th>
                 </tr>
@@ -130,7 +132,7 @@ const PurchaseRequestDialog = ({ isOpen, close, doctor, period, lines }: Purchas
                     </td>
                     <td>{r.company}</td>
                     <td className="text-right">{r.soldQty || '—'}</td>
-                    <td className="text-right">{r.stock ?? '—'}</td>
+                    {showStock && <td className="text-right">{r.stock ?? '—'}</td>}
                     <td>
                       <input
                         type="number"
@@ -161,7 +163,9 @@ const PurchaseRequestDialog = ({ isOpen, close, doctor, period, lines }: Purchas
           <input className="input" value={note} placeholder="e.g. supplier, delivery date" onChange={(e) => setNote(e.target.value)} />
         </div>
         <p className="text-xs text-body">
-          A purchase request does not change stock. When the medicines arrive, use “Receive stock” on each medicine to enter batch and expiry.
+          {showStock
+            ? 'A purchase request does not change stock. When the medicines arrive, use “Receive stock” on each medicine to enter batch and expiry.'
+            : 'The pharmacy will see your request and order the medicines. You can follow its status under Purchase Requests.'}
         </p>
       </div>
     </Modal>

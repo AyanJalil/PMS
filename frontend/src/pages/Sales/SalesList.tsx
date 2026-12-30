@@ -9,6 +9,7 @@ import useDebounce from '../../hooks/useDebounce';
 import { getSales } from '../../services/sales';
 import { getDoctors } from '../../services/users';
 import { formatDateTime, formatMoney, todayISO } from '../../utils/common';
+import { PAYMENT_METHOD, PAYMENT_METHODS, methodOf } from '../../constants';
 import type { Sale, User } from '../../types';
 
 const SalesList = () => {
@@ -18,6 +19,7 @@ const SalesList = () => {
   const [search, setSearch] = useState('');
   const debounced = useDebounce(search, 250);
   const [doctorId, setDoctorId] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState('');
   const [doctors, setDoctors] = useState<User[]>([]);
   const [rows, setRows] = useState<Sale[]>([]);
   const [loading, setLoading] = useState(true);
@@ -28,7 +30,7 @@ const SalesList = () => {
 
   useEffect(() => {
     setLoading(true);
-    getSales({ from, to, search: debounced, doctorId }).then((res) => {
+    getSales({ from, to, search: debounced, doctorId, paymentMethod }).then((res) => {
       setLoading(false);
       if (!res.success) {
         toast.error(res.message);
@@ -36,9 +38,21 @@ const SalesList = () => {
       }
       setRows(res.data);
     });
-  }, [from, to, debounced, doctorId]);
+  }, [from, to, debounced, doctorId, paymentMethod]);
 
-  const total = rows.reduce((s, r) => s + r.grandTotal, 0);
+  // Net of returns: what customers actually paid and kept.
+  const total = rows.reduce((s, r) => s + r.grandTotal - (r.returnedTotal ?? 0), 0);
+  // What the medicines kept by customers cost the pharmacy, and the profit on them.
+  const cost = rows.reduce((s, r) => s + (r.costTotal ?? 0) - (r.returnedCost ?? 0), 0);
+  const profit = total - cost;
+  const margin = total > 0 ? (profit / total) * 100 : 0;
+  const tone = profit < 0 ? 'text-meta-1' : profit === 0 ? 'text-body' : 'text-meta-3';
+  const cards = [
+    { label: 'Original cost', value: formatMoney(cost), cls: 'text-black dark:text-white' },
+    { label: 'Sale', value: formatMoney(total), cls: 'text-black dark:text-white' },
+    { label: 'Profit', value: formatMoney(profit), cls: tone },
+    { label: 'Margin', value: `${margin.toFixed(1)}%`, cls: tone },
+  ];
 
   const columns: TableColumn<Sale>[] = [
     {
@@ -67,11 +81,30 @@ const SalesList = () => {
     { name: 'Items', right: true, selector: (s) => s.items.length },
     { name: 'Sold by', selector: (s) => s.soldBy.name },
     {
+      name: 'Payment',
+      sortable: true,
+      selector: (s) => methodOf(s.payment),
+      cell: (s) => (
+        <span title={s.payment?.reference ? `Txn ${s.payment.reference}` : undefined}>
+          <span className={`badge ${PAYMENT_METHOD[methodOf(s.payment)].className}`}>
+            {PAYMENT_METHOD[methodOf(s.payment)].label}
+          </span>
+        </span>
+      ),
+    },
+    {
       name: 'Total',
       right: true,
       sortable: true,
       selector: (s) => s.grandTotal,
-      cell: (s) => <span className="font-medium text-black dark:text-white">{formatMoney(s.grandTotal)}</span>,
+      cell: (s) => (
+        <span className="text-right">
+          <span className="block font-medium text-black dark:text-white">{formatMoney(s.grandTotal)}</span>
+          {(s.returnedTotal ?? 0) > 0 && (
+            <span className="block text-xs text-danger">−{formatMoney(s.returnedTotal!)} returned</span>
+          )}
+        </span>
+      ),
     },
   ];
 
@@ -86,6 +119,15 @@ const SalesList = () => {
           </Link>
         }
       />
+      <div className="mb-6 grid grid-cols-2 gap-4 md:grid-cols-4">
+        {cards.map((c) => (
+          <div key={c.label} className="card p-4">
+            <p className="text-xs uppercase text-bodydark2">{c.label}</p>
+            <p className={`mt-1 text-lg font-semibold ${c.cls}`}>{c.value}</p>
+          </div>
+        ))}
+      </div>
+
       <div className="card">
         <div className="card-header">
           <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -96,6 +138,12 @@ const SalesList = () => {
               <option value="">All sales</option>
               {doctors.map((d) => (
                 <option key={d.id} value={d.id}>{d.name}</option>
+              ))}
+            </select>
+            <select className="input w-auto" value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} aria-label="Payment method">
+              <option value="">All payments</option>
+              {PAYMENT_METHODS.map((m) => (
+                <option key={m} value={m}>{PAYMENT_METHOD[m].label}</option>
               ))}
             </select>
             <span className="ml-2 text-body">
