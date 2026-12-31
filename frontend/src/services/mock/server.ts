@@ -1115,6 +1115,47 @@ const PR_STATUSES = ['pending', 'approved', 'ordered', 'accepted', 'dispatched',
 const sourceOf = (pr: PurchaseRequest): PurchaseRequestSource =>
   pr.source ?? (pr.createdBy.id === pr.doctor?.id ? 'doctor' : 'staff');
 
+// stock: one entry for each bill line; every line needs an expiry date, the
+// batch number defaults to the order number, the quantity to the bill's (0
+// leaves the line out). Same rules as the backend.
+type StockIn = NonNullable<PurchaseRequest['stockReceived']>[number];
+const readStockIn = (pr: PurchaseRequest, input: unknown): StockIn[] => {
+  if (!Array.isArray(input) || input.length === 0)
+    throw new ApiError(422, 'Enter the expiry date of each medicine received, so it can be added to the stock');
+  const byId = new Map(input.map((x: any) => [String(x?.medicineId), x]));
+  const lines = pr.bill!.items.map((l) => {
+    const x = byId.get(l.medicineId);
+    byId.delete(l.medicineId);
+    if (!x) throw new ApiError(422, `Enter the expiry date of ${l.medicineName}`);
+    const quantity = x.quantity == null || x.quantity === '' ? l.quantity : Number(x.quantity);
+    if (!Number.isInteger(quantity) || quantity < 0) throw new ApiError(422, `Quantity of ${l.medicineName} must be a whole number`);
+    if (quantity === 0) return null;
+    const expiryDate = String(x.expiryDate ?? '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)) throw new ApiError(422, `Expiry date of ${l.medicineName} is not a valid date`);
+    if (isExpired(expiryDate)) throw new ApiError(422, `${l.medicineName}: that expiry date has passed`);
+    const batchNo = String(x.batchNo ?? '').trim() || pr.requestNo;
+    return { medicineId: l.medicineId, medicineName: l.medicineName, batchNo, expiryDate, quantity, purchaseCost: l.unitPrice };
+  });
+  if (byId.size) throw new ApiError(422, "That medicine is not on this order's bill");
+  const kept = lines.filter((x): x is StockIn => x !== null);
+  if (kept.length === 0) throw new ApiError(422, 'Nothing to add: every quantity is 0');
+  return kept;
+};
+const addStockIn = (db: DB, pr: PurchaseRequest, lines: StockIn[], user: Actor) => {
+  // Checked first, so a clash leaves nothing half done.
+  for (const x of lines) {
+    const m = db.medicines.find((y) => y.id === x.medicineId);
+    if (!m) throw new ApiError(404, `${x.medicineName} not found`);
+    const b = m.batches.find((y) => y.batchNo.toLowerCase() === x.batchNo.toLowerCase());
+    if (b && b.expiryDate !== x.expiryDate)
+      throw new ApiError(409, `Batch ${b.batchNo} already exists with expiry ${b.expiryDate}. Use a different batch number.`);
+  }
+  for (const x of lines)
+    receiveStock(db, db.medicines.find((y) => y.id === x.medicineId)!, { ...x, note: `From ${pr.requestNo}` }, { id: user.id, name: user.name }, 'receipt');
+  pr.stockReceived = lines;
+  pr.stockReceivedAt = new Date().toISOString();
+};
+
 const findPR = (db: DB, id: string, user: Actor) => {
   const pr = db.purchaseRequests.find((p) => p.id === id);
   if (!pr) throw new ApiError(404, 'Purchase request not found');
@@ -1410,6 +1451,7 @@ route('put', 'purchase-requests/:id/status', ['admin', 'vendor'], ({ db, params,
   if (unpriced.length) throw new ApiError(422, `Set a sale price for the new medicine(s) ${unpriced.join(', ')}`);
   const taken = db.medicines.find((m) => fresh.some((l) => medKey(l.medicineName, l.company, l.strength) === medKey(m.name, m.company, m.strength)));
   if (taken) throw new ApiError(409, `${taken.name} by ${taken.company} was added to the inventory after this order was made. Remove it there or rename it, then receive again.`);
+  const stockIn = status === 'received' && source === 'staff' ? readStockIn(pr, body.stock) : null;
   const now = new Date().toISOString();
   pr.status = status;
   pr.source = source;
@@ -1461,6 +1503,19 @@ route('put', 'purchase-requests/:id/status', ['admin', 'vendor'], ({ db, params,
     done.push(change);
   }
   if (done.length) pr.priceUpdates = done;
+  // Stock goes in after the prices, so new medicines exist by then.
+  if (stockIn) addStockIn(db, pr, stockIn, user);
+  return showPR(pr, user);
+});
+
+// A vendor order received before receiving added stock: put it in once.
+route('post', 'purchase-requests/:id/stock', ADMIN_ONLY, ({ db, params, body, user }) => {
+  const pr = findPR(db, params.id, user);
+  if (sourceOf(pr) !== 'staff' || pr.status !== 'received' || !pr.bill)
+    throw new ApiError(409, 'Only a received vendor order can be added to stock');
+  if (pr.stockReceived?.length) throw new ApiError(409, `${pr.requestNo} is already in the stock`);
+  addStockIn(db, pr, readStockIn(pr, body.stock), user);
+  pr.updatedAt = new Date().toISOString();
   return showPR(pr, user);
 });
 

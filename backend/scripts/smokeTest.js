@@ -228,9 +228,23 @@ async function runChecks(base) {
   const noSale = await call(`purchase-requests/${pr1.data.id}/status`, "PUT", { status: "received", prices: salesIn.slice(1), paid: false }, admin);
   ok(noSale.status === 422 && noSale.message.includes(medBefore.name), `cost changed without a new sale price rejected (${noSale.message})`);
   ok((await call(`purchase-requests/${pr1.data.id}/status`, "PUT", { status: "received", prices: [{ ...salesIn[0], salePrice: medBefore.salePrice }, ...salesIn.slice(1)], paid: false }, admin)).status === 422, "the old sale price is not a new one");
-  const got = await call(`purchase-requests/${pr1.data.id}/status`, "PUT", { status: "received", prices: [{ ...salesIn[0], purchaseCost: 999 }, ...salesIn.slice(1)], updateStock: true, paid: false }, admin);
-  const medAfter = (await call(`medicines/${rxMed}`, "GET", null, admin)).data;
+  // Receiving puts the lines into the stock: each needs an expiry date.
+  const prices1 = [{ ...salesIn[0], purchaseCost: 999 }, ...salesIn.slice(1)];
+  const stockIn = pr1.data.items.map((l, i) => ({ medicineId: l.medicineId, expiryDate: "2030-06-30", ...(i === 0 ? { batchNo: "VB-1" } : {}) }));
+  const noStock = await call(`purchase-requests/${pr1.data.id}/status`, "PUT", { status: "received", prices: prices1, paid: false }, admin);
+  ok(noStock.status === 422 && noStock.message.includes("expiry"), `receiving needs the expiry dates (${noStock.message})`);
+  ok((await call(`purchase-requests/${pr1.data.id}/status`, "PUT", { status: "received", prices: prices1, stock: stockIn.slice(1), paid: false }, admin)).status === 422, "every bill line needs its expiry date");
+  ok((await call(`purchase-requests/${pr1.data.id}/status`, "PUT", { status: "received", prices: prices1, stock: stockIn.map((x, i) => (i ? x : { ...x, expiryDate: "2020-01-01" })), paid: false }, admin)).status === 422, "an expired batch cannot be received");
+  ok((await call(`purchase-requests/${pr1.data.id}`, "GET", null, admin)).data.status === "dispatched", "rejected stock changes nothing");
+  const qtyBefore = Object.fromEntries(lineMeds.map((m) => [m.id, m.availableQty]));
   const stockUnits = medBefore.batches.filter((b) => b.quantity > 0).reduce((n, b) => n + b.quantity, 0);
+  const got = await call(`purchase-requests/${pr1.data.id}/status`, "PUT", { status: "received", prices: prices1, stock: stockIn, updateStock: true, paid: false }, admin);
+  const medAfter = (await call(`medicines/${rxMed}`, "GET", null, admin)).data;
+  const after1 = await Promise.all(pr1.data.items.map(async (l) => (await call(`medicines/${l.medicineId}`, "GET", null, admin)).data));
+  ok(got.success && after1.every((m, i) => m.availableQty === qtyBefore[m.id] + pr1.data.items[i].quantity), `received quantities are added to the stock (${got.message})`);
+  ok(medAfter.batches.some((b) => b.batchNo === "VB-1" && b.expiryDate === "2030-06-30" && b.quantity === pr1.data.items[0].quantity && b.purchaseCost === 10) && after1[1].batches.some((b) => b.batchNo === got.data.requestNo), "each line becomes a batch at the bill price; the batch number defaults to the order number");
+  ok(got.data.stockReceived.length === pr1.data.items.length && (await call(`medicines/${rxMed}/movements`, "GET", null, admin)).data[0].refNo === got.data.requestNo, "the order keeps what went into the stock; the ledger points at it");
+  ok((await call(`purchase-requests/${pr1.data.id}/stock`, "POST", { stock: stockIn }, admin)).status === 409, "an order cannot be added to the stock twice");
   ok(medAfter.purchaseCost === 10 && medAfter.salePrice === newSale && medAfter.priceHistory.at(-1).salePrice === newSale, "receiving sets the bill price as purchase cost and the new sale price");
   ok(medAfter.batches.filter((b) => b.quantity > 0).every((b) => b.purchaseCost === 10) && got.data.priceUpdates[0].stockUpdated === stockUnits && got.data.priceUpdates[0].oldSalePrice === medBefore.salePrice, "stock on the shelf takes the new cost; change kept on the request");
   ok(got.data.status === "received" && got.data.history.length === 5 && got.data.payment.status === "pending" && got.data.source === "staff", "pending -> ordered -> accepted -> dispatched -> received, payment pending");
@@ -262,11 +276,20 @@ async function runChecks(base) {
   ok((await call(MP, "PUT", { status: "dispatched", bill: [{ medicineId: flagyl.id, unitPrice: flNow.purchaseCost }, { medicineId: newLine.medicineId, unitPrice: 8 }] }, vendorTok)).success, "vendor bills it");
   const noNew = await call(MP, "PUT", { status: "received", prices: [], paid: true }, admin);
   ok(noNew.status === 422 && noNew.message.includes("Zyrtec"), `a new medicine needs a sale price when received (${noNew.message})`);
-  const manGot = await call(MP, "PUT", { status: "received", prices: [{ medicineId: newLine.medicineId, salePrice: 12 }], paid: true }, admin);
+  const manStock = [{ medicineId: flagyl.id, expiryDate: "2031-01-31" }, { medicineId: newLine.medicineId, expiryDate: "2031-01-31", quantity: 45 }];
+  const manGot = await call(MP, "PUT", { status: "received", prices: [{ medicineId: newLine.medicineId, salePrice: 12 }], stock: manStock, paid: true }, admin);
   const zyr = (await call(`medicines/${newLine.medicineId}`, "GET", null, admin)).data;
   ok(manGot.success && manGot.data.payment.status === "paid" && manGot.data.priceUpdates.some((p) => p.added && p.salePrice === 12), "received: the new medicine is added, noted on the order");
-  ok(zyr && zyr.name === "Zyrtec" && zyr.purchaseCost === 8 && zyr.salePrice === 12 && zyr.formula === "Cetirizine" && zyr.availableQty === 0, "new medicine in the inventory with the bill cost and its sale price, no stock yet");
+  ok(zyr && zyr.name === "Zyrtec" && zyr.purchaseCost === 8 && zyr.salePrice === 12 && zyr.formula === "Cetirizine" && zyr.availableQty === 45, "new medicine in the inventory with the bill cost, its sale price and the quantity received (45 of 50)");
   ok((await call(`medicines/${flagyl.id}`, "GET", null, admin)).data.salePrice === flNow.salePrice, "a medicine whose cost did not change keeps its sale price");
+  // An order received before receiving added stock can be added once later.
+  await mongoose.connection.db.collection("purchaserequests").updateOne({ requestNo: manGot.data.requestNo }, { $unset: { stockReceived: "", stockReceivedAt: "" } });
+  const zyrQ = zyr.availableQty;
+  ok((await call(`purchase-requests/${man.data.id}/stock`, "POST", { stock: manStock }, vendorTok)).status === 403, "a vendor cannot add an order to the stock");
+  ok((await call(`purchase-requests/${prDoc.data.id}/stock`, "POST", { stock: manStock }, admin)).status === 409, "a doctor's request has no stock to add");
+  const late = await call(`purchase-requests/${man.data.id}/stock`, "POST", { stock: manStock }, admin);
+  ok(late.success && late.data.stockReceived.length === 2 && (await call(`medicines/${newLine.medicineId}`, "GET", null, admin)).data.availableQty === zyrQ + 45, `an older received order is added to the stock later (${late.message})`);
+  ok((await call(`purchase-requests/${man.data.id}/stock`, "POST", { stock: manStock }, admin)).status === 409, "and only once");
 
   const hist = (await call(`patients/${pat.id}/history`, "GET", null, admin)).data;
   ok(hist.sales.length === 1 && hist.sales[0].doctor.id === kamran.id, "patient history shows the sale and its doctor");

@@ -6,10 +6,10 @@ const User = require("../../models/User");
 const { DOSAGE_FORMS, PURCHASE_REQUEST_STATUS, USER_ROLE } = require("../../constants");
 const { conflict, forbidden, invalid, notFound, ok, wrapAll } = require("../../helpers/http");
 const { nextSeq, pad } = require("../../helpers/counters");
-const { dayRange } = require("../../helpers/dates");
+const { dayRange, isExpired } = require("../../helpers/dates");
 const { monthRange, previousMonth } = require("../../helpers/doctorRecord");
 const { findProcessed, markProcessed } = require("../../helpers/idempotency");
-const { userRef } = require("../../helpers/stock");
+const { addToBatch, userRef } = require("../../helpers/stock");
 const { nonNegative, objectId, positiveInt, required, searchRegex, str, validDate } = require("../../helpers/validate");
 const { runTxn } = require("../../helpers/txn");
 
@@ -107,6 +107,57 @@ function readPrices(pr, input) {
     const salePrice = num(p.salePrice, "Sale price");
     return { medicineId: mid, purchaseCost: purchaseCost === undefined ? undefined : Math.round(purchaseCost * 100) / 100, salePrice: salePrice === undefined ? undefined : Math.round(salePrice * 100) / 100 };
   });
+}
+
+// stock: [{ medicineId, batchNo?, expiryDate, quantity? }], one for each bill
+// line. Every line needs an expiry date; the batch number defaults to the
+// order number, the quantity to the bill's (0 leaves that line out).
+function readStock(pr, input) {
+  if (!Array.isArray(input) || input.length === 0)
+    invalid("Enter the expiry date of each medicine received, so it can be added to the stock");
+  const byId = new Map(input.map((x) => [String(x?.medicineId), x]));
+  const lines = pr.bill.items.map((l) => {
+    const mid = l.medicineId.toString();
+    const x = byId.get(mid);
+    byId.delete(mid);
+    if (!x) invalid(`Enter the expiry date of ${l.medicineName}`);
+    const quantity = x.quantity === undefined || x.quantity === null || x.quantity === "" ? l.quantity : Number(x.quantity);
+    if (!Number.isInteger(quantity) || quantity < 0) invalid(`Quantity of ${l.medicineName} must be a whole number`);
+    if (quantity === 0) return null;
+    const expiryDate = validDate(x.expiryDate, `Expiry date of ${l.medicineName}`);
+    if (isExpired(expiryDate)) invalid(`${l.medicineName}: that expiry date has passed`);
+    const batchNo = str(x.batchNo) || pr.requestNo;
+    if (batchNo.length > 40) invalid(`Batch number of ${l.medicineName} is too long`);
+    return { medicineId: mid, medicineName: l.medicineName, batchNo, expiryDate, quantity, purchaseCost: l.unitPrice };
+  });
+  if (byId.size) invalid("That medicine is not on this order's bill");
+  const kept = lines.filter(Boolean);
+  if (kept.length === 0) invalid("Nothing to add: every quantity is 0");
+  return kept;
+}
+
+// Put the received lines into the inventory, each as a batch at the bill's
+// price, with a ledger row pointing at the order. Medicines must exist.
+// Checked before anything changes: a typed batch number that already exists
+// with another expiry would stop the stock half way.
+async function checkBatches(lines) {
+  const meds = await Medicine.find({ _id: { $in: lines.map((x) => x.medicineId) } }, { name: 1, batches: 1 }).lean();
+  for (const x of lines) {
+    const b = meds.find((m) => m._id.toString() === x.medicineId)?.batches.find((y) => y.batchNo.toLowerCase() === x.batchNo.toLowerCase());
+    if (b && b.expiryDate !== x.expiryDate)
+      conflict(`${x.medicineName}: batch ${b.batchNo} already exists with expiry ${b.expiryDate}. Use a different batch number.`);
+  }
+}
+
+async function addReceivedStock(pr, lines, by, session) {
+  for (const x of lines) {
+    const m = await Medicine.findById(x.medicineId).session(session ?? null);
+    if (!m) notFound(x.medicineName);
+    const movement = addToBatch(m, { ...x, note: `From ${pr.requestNo}` }, by, "receipt");
+    movement.refNo = pr.requestNo;
+    await m.save({ session });
+    await movement.save({ session });
+  }
 }
 
 async function findVendor(vendorId) {
@@ -366,6 +417,7 @@ exports.updateStatus = async (req, res) => {
   if (status === "dispatched") set.bill = { ...readBill(pr, req.body.bill), at: new Date(), by: userRef(req.user) };
   // Receiving a vendor order: the bill's prices become the purchase cost.
   let prices = [];
+  let stock = null; // lines to put into the inventory (vendor orders)
   if (status === "received" && source === "staff") {
     if (!pr.bill) conflict("This order has no bill from the vendor yet");
     const sale = new Map(readPrices(pr, req.body.prices).map((p) => [p.medicineId, p.salePrice]));
@@ -385,6 +437,10 @@ exports.updateStatus = async (req, res) => {
     if (unpriced.length) invalid(`Set a sale price for the new medicine(s) ${unpriced.join(", ")}`);
     const taken = await Medicine.findOne({ key: { $in: fresh.map((l) => Medicine.keyFor(l.medicineName, l.company, l.strength)) } }).lean();
     if (taken) conflict(`${medLabel(taken)} was added to the inventory after this order was made. Remove it there or rename it, then receive again.`);
+    stock = readStock(pr, req.body.stock);
+    await checkBatches(stock);
+    set.stockReceived = stock;
+    set.stockReceivedAt = new Date();
     const paid = req.body.paid === true;
     set.payment = paid ? { status: "paid", paidAt: new Date(), paidBy: userRef(req.user) } : { status: "pending" };
   }
@@ -400,6 +456,12 @@ exports.updateStatus = async (req, res) => {
     if (!u) conflict("This purchase request was changed by someone else. Reload and try again.");
     if (prices.length === 0) return u;
     const done = [];
+    const finish = async () => {
+      // Stock goes in after the prices, so new medicines exist by then.
+      if (stock) await addReceivedStock(pr, stock, req.user, session);
+      if (done.length === 0) return u;
+      return PurchaseRequest.findByIdAndUpdate(id, { $set: { priceUpdates: done } }, { new: true, session }).lean();
+    };
     for (const p of prices) {
       const m = await Medicine.findById(p.medicineId).session(session ?? null);
       if (!m) {
@@ -455,8 +517,7 @@ exports.updateStatus = async (req, res) => {
       await m.save({ session });
       done.push(change);
     }
-    if (done.length === 0) return u;
-    return PurchaseRequest.findByIdAndUpdate(id, { $set: { priceUpdates: done } }, { new: true, session }).lean();
+    return finish();
   });
   const money = (n) => `Rs ${n.toLocaleString("en-PK", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   let msg = `${updated.requestNo} marked ${status}`;
@@ -464,8 +525,32 @@ exports.updateStatus = async (req, res) => {
   else if (status === "accepted") msg = `${updated.requestNo} accepted`;
   else if (status === "dispatched") msg = `${updated.requestNo} dispatched · bill ${money(updated.bill.total)}`;
   else if (status === "received" && source === "staff")
-    msg = `${updated.requestNo} received · payment ${updated.payment.status}${updated.priceUpdates?.length ? ` · ${updated.priceUpdates.length} price(s) updated` : ""}`;
+    msg = `${updated.requestNo} received · payment ${updated.payment.status}${updated.priceUpdates?.length ? ` · ${updated.priceUpdates.length} price(s) updated` : ""} · ${updated.stockReceived.length} medicine(s) added to stock`;
   return ok(res, show(req, updated), msg);
+};
+
+// POST /purchase-requests/:id/stock  { stock: [...] }  (admin)
+// For a vendor order received before receiving added stock: puts its lines
+// into the inventory once.
+exports.addStock = async (req, res) => {
+  const id = objectId(req.params.id, "Purchase request");
+  const pr = await PurchaseRequest.findOne({ _id: id, ...CURRENT }).lean();
+  if (!pr) notFound("Purchase request");
+  if (sourceOf(pr) !== "staff" || pr.status !== "received" || !pr.bill) conflict("Only a received vendor order can be added to stock");
+  if (pr.stockReceived?.length) conflict(`${pr.requestNo} is already in the stock`);
+  const stock = readStock(pr, req.body.stock);
+  await checkBatches(stock);
+  const updated = await runTxn(async (session) => {
+    const u = await PurchaseRequest.findOneAndUpdate(
+      { _id: id, $or: [{ stockReceived: { $exists: false } }, { stockReceived: { $size: 0 } }] },
+      { $set: { stockReceived: stock, stockReceivedAt: new Date() } },
+      { new: true, session },
+    ).lean();
+    if (!u) conflict(`${pr.requestNo} is already in the stock`);
+    await addReceivedStock(pr, stock, req.user, session);
+    return u;
+  });
+  return ok(res, show(req, updated), `${updated.requestNo}: ${stock.length} medicine(s) added to stock`);
 };
 
 // PUT /purchase-requests/:id/payment  { paid: true }  (admin)

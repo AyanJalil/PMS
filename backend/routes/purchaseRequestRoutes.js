@@ -51,13 +51,19 @@ const STAFF = allowRoles("admin");
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
  * /purchase-requests/{id}/status:
  *   put:
- *     summary: Vendor order pending -> ordered (vendorId, admin) -> accepted (vendor) -> dispatched (vendor; bill [{ medicineId, unitPrice }]) -> received (admin; paid true or the payment stays pending; the bill prices become the purchase cost, prices [{ medicineId, salePrice }] and updateStock optional), or cancelled. Doctor request pending -> approved -> received, or cancelled (admin only)
+ *     summary: Vendor order pending -> ordered (vendorId, admin) -> accepted (vendor) -> dispatched (vendor; bill [{ medicineId, unitPrice }]) -> received (admin; paid true or the payment stays pending; the bill prices become the purchase cost, prices [{ medicineId, salePrice }] and updateStock optional; stock [{ medicineId, expiryDate, batchNo optional, quantity optional }] for every bill line puts it into the inventory), or cancelled. Doctor request pending -> approved -> received, or cancelled (admin only)
  *     tags: [Purchase requests]
  *     security: [{ x-auth-token: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
  * /purchase-requests/{id}/payment:
  *   put:
  *     summary: Mark a received vendor order's bill paid (admin). Body paid true
+ *     tags: [Purchase requests]
+ *     security: [{ x-auth-token: [] }]
+ *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+ * /purchase-requests/{id}/stock:
+ *   post:
+ *     summary: Add a vendor order received before stock was added on receiving to the inventory, once (admin). Body stock [{ medicineId, expiryDate, batchNo optional, quantity optional }]
  *     tags: [Purchase requests]
  *     security: [{ x-auth-token: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
@@ -70,5 +76,6 @@ router.get("/:id", allowRoles("admin", "doctor", "vendor"), purchaseRequestContr
 // A vendor may only accept, then dispatch, an order sent to them.
 router.put("/:id/status", allowRoles("admin", "vendor"), purchaseRequestController.updateStatus);
 router.put("/:id/payment", STAFF, purchaseRequestController.markPaid);
+router.post("/:id/stock", STAFF, purchaseRequestController.addStock);
 
 module.exports = router;

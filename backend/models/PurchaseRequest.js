@@ -79,6 +79,20 @@ const PurchaseRequestSchema = new Schema(
         added: Boolean, // a new medicine, added to the inventory on receiving
       },
     ],
+    // Stock put into the inventory from this order (one batch per line).
+    // Empty on orders received before stock was added on receiving.
+    stockReceived: [
+      {
+        _id: false,
+        medicineId: { type: Schema.Types.ObjectId, ref: "Medicine" },
+        medicineName: String,
+        batchNo: String,
+        expiryDate: String,
+        quantity: Number,
+        purchaseCost: Number,
+      },
+    ],
+    stockReceivedAt: Date,
     createdBy: { type: userRef, required: true },
     history: [{ _id: false, status: String, at: Date, by: { type: userRef } }],
   },

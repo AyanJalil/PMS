@@ -95,6 +95,7 @@ and rules) is `src/services/mock/server.ts`.
 | POST | `purchase-requests` | admin, doctor | `{ doctorId, from, to, items[{ medicineId, soldQty, quantity }], note, clientRequestId }` |
 | PUT | `purchase-requests/:id/status` | admin, vendor | Vendor order: pending → ordered (vendorId) → accepted (vendor) → dispatched (vendor, `bill`) → received (`paid`, `prices`, `updateStock`); doctor request: pending → approved → received; or cancelled |
 | PUT | `purchase-requests/:id/payment` | admin | `{ paid: true }` for a received vendor order left unpaid |
+| POST | `purchase-requests/:id/stock` | admin | `{ stock }` adds an order received before receiving added stock, once |
 | GET | `dashboard/summary?from=&to=` | staff | Period filter (Today, Last week, Last month, 3 months, Range); see `DashboardSummary` type |
 | GET | `users?search=&role=` | admin | Accounts without passwords |
 | POST | `users` | admin | `{ name, email, role, password }` |
@@ -104,7 +105,7 @@ and rules) is `src/services/mock/server.ts`.
 ### Rules the backend must keep
 
 - Only `POST sales` reduces stock, inside one transaction with the sale, invoice and stock movements.
-  Purchase requests never change stock; deliveries are entered with "Receive stock".
+  Receiving a vendor order puts every bill line into the stock: a batch per line (quantity, batch no. defaulting to the order number, expiry date) at the bill price. A doctor's request does not change stock; that delivery is entered with "Receive stock".
 - Stock is deducted first-expiry-first-out from non-expired batches only; expired stock is never sold.
 - Reject any line asking for more than the available quantity (409).
 - Each sale line stores `unitPrice` at the time of sale; later price edits never change old invoices.

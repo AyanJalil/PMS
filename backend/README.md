@@ -50,7 +50,7 @@ npm run smoke
 ```
 
 Starts throwaway in-memory databases (one with transactions, one without), seeds them, and checks
-189 rules over HTTP: no overselling (including two sales at the same moment), expired stock never
+201 rules over HTTP: no overselling (including two sales at the same moment), expired stock never
 sold, prices on old invoices unchanged, sale cost and profit from the batches sold, every deduction linked to its invoice, sales linked to the
 prescribing doctor, doctor records without patient names and only the doctor's own, purchase
 requests (one row per medicine, status flow, who may see them), customer returns (never more than was sold, stock back, reports net of returns), roles and user management, shifts (the pharmacist starts a morning or evening shift; no sale, return or cash move without one; the next shift starts only after the open one is closed with a count, which is kept as a closing record), the cash drawer balance, double submits recorded once, and logout ending
@@ -95,6 +95,7 @@ The dashboard counts refunds on the day they were given (`returnsTotal`, `return
 | POST | `/api/purchase-requests` without `doctorId`: an order by hand sent straight to a vendor `{ vendorId, items[{ medicineId, quantity } or { newMedicine: { name, company, formula, strength, dosageForm }, quantity }], note, clientRequestId }`; created as ordered, no doctor or period. A new medicine (409 if already in the inventory) gets a reserved `medicineId` and `newMedicine: true`; it is added to the inventory when received, with the bill's cost and a sale price that must be given (422) | admin |
 | PUT | `/api/purchase-requests/:id/status` `{ status, ... }`. Vendor orders (`source: staff`, made by the admin): pending → ordered (`vendorId`) → accepted (vendor) → dispatched (vendor, `bill[{ medicineId, unitPrice }]` for every line) → received (`paid: true`, or the payment stays pending; the bill prices become the purchase cost; `prices[{ medicineId, salePrice }]` must give a new sale price for every medicine whose cost changed (422 otherwise), others optional, `updateStock: true` gives stock on the shelf the new cost; saved as `priceUpdates`), or cancelled. Doctor requests (`source: doctor`, made by a doctor): pending → approved → received, or cancelled; no vendor, bill or payment | admin; vendor only accepts, then dispatches, their own |
 | PUT | `/api/purchase-requests/:id/payment` `{ paid: true }` (a received vendor order whose bill was left pending) | admin |
+| POST | `/api/purchase-requests/:id/stock` `{ stock: [{ medicineId, expiryDate, batchNo?, quantity? }] }` (a vendor order received before receiving added stock; once) | admin |
 | GET | `/api/dashboard/summary?from=&to=` (or `?date=`) | staff |
 | GET / POST | `/api/users` (`?search=&role=`) | admin |
 | PUT | `/api/users/:id` (name, email, role, isActive); `/api/users/:id/password` | admin |

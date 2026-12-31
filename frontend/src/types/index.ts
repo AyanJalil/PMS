@@ -411,6 +411,17 @@ export interface PurchaseRequest {
     stockUpdated: number;
     added?: boolean; // a new medicine added to the inventory on receiving
   }[];
+  // Stock put into the inventory from this order; missing or empty on orders
+  // received before receiving added stock.
+  stockReceived?: {
+    medicineId: string;
+    medicineName: string;
+    batchNo: string;
+    expiryDate: string;
+    quantity: number;
+    purchaseCost: number;
+  }[];
+  stockReceivedAt?: string | null;
   createdBy: { id: string; name: string };
   history: { status: PurchaseRequestStatus; at: string; by: { id: string; name: string } }[];
 }

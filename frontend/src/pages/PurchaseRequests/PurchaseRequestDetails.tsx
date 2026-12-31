@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import { toast } from 'react-toastify';
-import { BanknotesIcon, CheckCircleIcon, CheckIcon, PaperAirplaneIcon, PrinterIcon, XCircleIcon } from '@heroicons/react/24/outline';
+import { ArchiveBoxArrowDownIcon, BanknotesIcon, CheckCircleIcon, CheckIcon, PaperAirplaneIcon, PrinterIcon, XCircleIcon } from '@heroicons/react/24/outline';
 import Breadcrumb from '../../components/Breadcrumbs/Breadcrumb';
 import ConfirmationModal from '../../components/ConfirmationDialog/ConfirmationModal';
 import Modal from '../../components/Dialog/Modal';
@@ -63,6 +63,7 @@ const PurchaseRequestDetails = () => {
   const [vendors, setVendors] = useState<ManagedUser[] | null>(null);
   const [vendorId, setVendorId] = useState('');
   const [payAsk, setPayAsk] = useState(false);
+  const [stockAsk, setStockAsk] = useState(false);
 
   useEffect(() => {
     getPurchaseRequest(id).then((res) => {
@@ -81,6 +82,9 @@ const PurchaseRequestDetails = () => {
   const actions = ACTIONS[source][pr.status] ?? [];
   // A vendor order's receive opens the bill dialog; a doctor's request just confirms.
   const billReceive = confirm === 'received' && source === 'staff';
+  // A vendor order received before receiving added stock: add it now.
+  const needsStock =
+    !isDoctor && source === 'staff' && pr.status === 'received' && !!pr.bill && !(pr.stockReceived?.length ?? 0);
   const billPrice = new Map((pr.bill?.items ?? []).map((l) => [l.medicineId, l]));
 
   const pay = async () => {
@@ -140,6 +144,11 @@ const PurchaseRequestDetails = () => {
         pageName={`Purchase request ${pr.requestNo}`}
         actions={
           <>
+            {needsStock && (
+              <button className="btn-primary" onClick={() => setStockAsk(true)}>
+                <ArchiveBoxArrowDownIcon className="h-4 w-4" /> Add to stock
+              </button>
+            )}
             {!isDoctor && pr.payment?.status === 'pending' && (
               <button className="btn-primary" onClick={() => setPayAsk(true)}>
                 <BanknotesIcon className="h-4 w-4" /> Mark bill paid
@@ -302,6 +311,27 @@ const PurchaseRequestDetails = () => {
               </ul>
             </div>
           )}
+          {needsStock && (
+            <p className="rounded-md bg-danger/10 px-4 py-3 text-xs text-danger">
+              Received, but these medicines are not in the stock yet. Use “Add to stock” to enter each batch and expiry.
+            </p>
+          )}
+          {!isDoctor && (pr.stockReceived?.length ?? 0) > 0 && (
+            <div className="card p-5 text-sm">
+              <h3 className="card-title mb-3">Added to stock</h3>
+              <ul className="flex flex-col gap-3">
+                {pr.stockReceived!.map((x) => (
+                  <li key={x.medicineId}>
+                    <span className="font-medium text-black dark:text-white">{x.medicineName}</span>
+                    <span className="block text-xs text-body">
+                      {x.quantity} units · batch {x.batchNo} · expires {formatDate(x.expiryDate)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {pr.stockReceivedAt && <p className="mt-3 text-xs text-body">On {formatDateTime(pr.stockReceivedAt)}</p>}
+            </div>
+          )}
           {!isDoctor && pr.status === 'ordered' && pr.vendor && (
             <p className="rounded-md bg-gray-2 px-4 py-3 text-xs text-body dark:bg-meta-4">
               Sent to {pr.vendor.name}. Waiting for them to accept it.
@@ -314,8 +344,9 @@ const PurchaseRequestDetails = () => {
           )}
           {!isDoctor && (pr.status === 'dispatched' || pr.status === 'approved') && (
             <p className="rounded-md bg-meta-5/10 px-4 py-3 text-xs text-meta-5">
-              {pr.status === 'dispatched' ? 'On the way. ' : 'Approved. '}
-              When the delivery arrives, open each medicine and use “Receive stock” to add the batch and expiry, then mark this request received.
+              {pr.status === 'dispatched'
+                ? 'On the way. When the delivery arrives, mark it received: enter each batch and expiry there and the medicines go into the stock.'
+                : 'Approved. When the delivery arrives, open each medicine and use “Receive stock” to add the batch and expiry, then mark this request received.'}
             </p>
           )}
           {!isDoctor && pr.payment?.status === 'pending' && pr.bill && (
@@ -369,6 +400,14 @@ const PurchaseRequestDetails = () => {
         close={() => setConfirm(null)}
         pr={pr}
         onDone={setPr}
+      />
+
+      <ReceiveRequestDialog
+        isOpen={stockAsk}
+        close={() => setStockAsk(false)}
+        pr={pr}
+        onDone={setPr}
+        mode="stock"
       />
 
       <ConfirmationModal

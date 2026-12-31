@@ -42,12 +42,19 @@ export const setPurchaseRequestStatus = (id: string, status: PurchaseRequestStat
 
 // Receive a vendor order: the bill's prices become the purchase cost;
 // prices: new sale prices; updateStock: stock on the shelf takes the new cost;
-// paid: false leaves the payment pending. A doctor's request is received with
+// stock: the lines put into the inventory; paid: false leaves the payment pending. A doctor's request is received with
 // setPurchaseRequestStatus.
 export const receivePurchaseRequest = (
   id: string,
-  body: { prices: { medicineId: string; salePrice: number }[]; updateStock: boolean; paid: boolean },
+  body: { prices: { medicineId: string; salePrice: number }[]; updateStock: boolean; paid: boolean; stock: StockInLine[] },
 ) => call<PurchaseRequest>(`purchase-requests/${id}/status`, 'put', { status: 'received', ...body });
+
+// Each bill line received into the stock: quantity, expiry, batch no. (empty: the order number).
+export type StockInLine = { medicineId: string; quantity: number; expiryDate: string; batchNo?: string };
+
+// A vendor order received before receiving added stock: put it into the stock once.
+export const addRequestStock = (id: string, stock: StockInLine[]) =>
+  call<PurchaseRequest>(`purchase-requests/${id}/stock`, 'post', { stock });
 
 // A received vendor order whose bill was left unpaid.
 export const markRequestPaid = (id: string) =>
