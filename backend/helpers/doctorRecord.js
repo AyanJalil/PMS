@@ -50,7 +50,7 @@ function summarizeSales(sales, { isDoctor }) {
   return { lines, summary, totalUnits: summary.reduce((n, r) => n + r.quantity, 0) };
 }
 
-/** Adds current stock (availableQty, minStock) to summary rows, in place. */
+/** Adds current stock (availableQty, minStock) and the box size to summary rows, in place. */
 async function attachStock(rows) {
   const ids = [...new Set(rows.map((r) => r.medicineId.toString()))].map((id) => new mongoose.Types.ObjectId(id));
   const meds = await Medicine.find({ _id: { $in: ids } }).lean();
@@ -60,6 +60,7 @@ async function attachStock(rows) {
     if (!m) continue;
     r.availableQty = withStock(m).availableQty;
     r.minStock = m.minStock;
+    r.packSize = m.packSize ?? 0;
   }
   return rows;
 }

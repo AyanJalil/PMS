@@ -9,7 +9,7 @@ const router = express.Router();
  * @swagger
  * /dashboard/summary:
  *   get:
- *     summary: Sales for a period (from..to, or one date), stock summary, low stock and expiry alerts (pharmacy staff)
+ *     summary: Sales for a period (from..to, or one date), stock summary, low stock and expiry alerts (pharmacy staff); for an admin also the medicines vendors rejected on their bills in the period (rejected)
  *     tags: [Dashboard]
  *     security: [{ x-auth-token: [] }]
  *     parameters: [{ in: query, name: from, schema: { type: string } }, { in: query, name: to, schema: { type: string } }, { in: query, name: date, schema: { type: string } }]

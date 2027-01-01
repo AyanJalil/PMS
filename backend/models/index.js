@@ -10,3 +10,5 @@ require("./Counter");
 require("./IdempotencyKey");
 require("./DrawerSession");
 require("./Setting");
+require("./VendorPrice");
+require("./Bill");

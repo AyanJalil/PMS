@@ -1,21 +1,60 @@
 // Shifts and their cash drawer: how much cash should be in it right now.
 //   expected = opening cash + cash sales - refunds + cash in - cash out
 // (card, Easypaisa, JazzCash and bank payments are counted but not in the drawer)
-// Sales and refunds are those made while the drawer was open.
+// Sales and refunds are those made while the drawer was open. Only the cash
+// counter takes money; a bill counter shift counts the bills it sent.
 const DrawerSession = require("../../models/DrawerSession");
 const Sale = require("../../models/Sale");
+const Bill = require("../../models/Bill");
 const { conflict, invalid, notFound, ok, wrapAll } = require("../../helpers/http");
 const { findProcessed, markProcessed } = require("../../helpers/idempotency");
 const { nonNegative, objectId, str } = require("../../helpers/validate");
-const { requireShift, SHIFT_LABEL } = require("../../helpers/shift");
-const { SHIFTS } = require("../../constants");
+const {
+  requireShift,
+  requireCashShift,
+  ownShift,
+  cashShift,
+  counterOf,
+  describe,
+  OPEN_CASH,
+  SHIFT_LABEL,
+  COUNTER_LABEL,
+} = require("../../helpers/shift");
+const { COUNTERS, SHIFTS, USER_ROLE } = require("../../constants");
 const { dayRange } = require("../../helpers/dates");
 
 const round2 = (n) => Math.round(n * 100) / 100;
 const userRef = (u) => ({ _id: u._id, name: u.name });
 
+const NO_CASH = {
+  salesCount: 0,
+  salesTotal: 0,
+  cashSalesTotal: 0,
+  byMethod: {},
+  refundsCount: 0,
+  refundsTotal: 0,
+  cashIn: 0,
+  cashOut: 0,
+  expectedCash: 0,
+};
+
+/** A bill counter shift: the bills it sent and what became of them. */
+async function billSummary(session) {
+  const bills = await Bill.find({ shiftId: session._id }, { status: 1, total: 1 }).lean();
+  const count = (st) => bills.filter((b) => b.status === st).length;
+  return {
+    ...NO_CASH,
+    billsCount: bills.length,
+    billsTotal: round2(bills.filter((b) => b.status !== "cancelled").reduce((s, b) => s + (b.total ?? 0), 0)),
+    billsPaid: count("paid"),
+    billsPending: count("pending"),
+    billsCancelled: count("cancelled"),
+  };
+}
+
 /** Sales, refunds and cash moves of a session, and the cash it should hold. */
 async function summarize(session) {
+  if (counterOf(session) === "bill") return billSummary(session);
   const from = session.openedAt;
   const to = session.closedAt ?? new Date();
   const [sales, returned] = await Promise.all([
@@ -49,14 +88,26 @@ async function summarize(session) {
   };
 }
 
-const withSummary = async (s) => ({ ...s, summary: s.status === "closed" ? s.summary : await summarize(s) });
+const withSummary = async (s) => ({
+  ...s,
+  counter: counterOf(s),
+  summary: s.status === "closed" ? s.summary : await summarize(s),
+});
 
 const money = nonNegative;
 
-// GET /drawer   The open drawer with its live balance, or null.
+// GET /drawer   The shift the user works under, with its live figures, or
+// null: their own open shift; for an admin the open cash counter.
 exports.current = async (req, res) => {
-  const s = await DrawerSession.findOne({ status: "open" }).lean();
+  const s =
+    (await ownShift(req.user)) ?? (req.user.role === USER_ROLE.ADMIN ? await cashShift() : null);
   return ok(res, s ? await withSummary(s) : null);
+};
+
+// GET /drawer/open   Every open shift (the cash counter and bill counters).
+exports.openList = async (req, res) => {
+  const list = await DrawerSession.find({ status: "open" }).sort({ openedAt: 1 }).lean();
+  return ok(res, await Promise.all(list.map(withSummary)));
 };
 
 // GET /drawer/history?from=&to=   Shift records, newest first (default: last 100).
@@ -73,26 +124,35 @@ exports.history = async (req, res) => {
   return ok(res, await Promise.all(list.map(withSummary)));
 };
 
-const alreadyOpen = async () => {
-  const s = await DrawerSession.findOne({ status: "open" }).lean();
-  conflict(
-    s
-      ? `${s.openedBy.name}'s ${SHIFT_LABEL[s.shift].toLowerCase()} shift is still open. It must be closed first.`
-      : "A shift is already open",
-  );
+// Why this shift cannot start: the user already has one, or (cash counter)
+// someone else is on the cash counter.
+const blockedBy = async (user, counter) => {
+  const own = await ownShift(user);
+  if (own) conflict(`Your ${SHIFT_LABEL[own.shift].toLowerCase()} shift (${COUNTER_LABEL[counterOf(own)]}) is still open. Close it first.`);
+  if (counter === "cash") {
+    const cash = await DrawerSession.findOne(OPEN_CASH).lean();
+    if (cash) conflict(`${describe(cash)} is still open. Only one cash counter can be open: start a bill counter instead.`);
+  }
 };
 
-// POST /drawer/open  { shift: morning | evening, openingCash }   Start a shift.
+// POST /drawer/open  { shift: morning | evening, counter: cash | bill, openingCash }
+// Start a shift. The cash counter needs the cash already in the drawer.
 exports.open = async (req, res) => {
   const shift = str(req.body.shift);
   if (!SHIFTS.includes(shift)) invalid("Choose the morning or the evening shift");
-  const openingCash = money(req.body.openingCash, "Opening cash");
-  if (await DrawerSession.exists({ status: "open" })) await alreadyOpen();
+  const counter = str(req.body.counter) || "cash";
+  if (!COUNTERS.includes(counter)) invalid("Choose the cash counter or the bill counter");
+  const openingCash = counter === "cash" ? money(req.body.openingCash, "Opening cash") : 0;
+  await blockedBy(req.user, counter);
   try {
-    const s = await DrawerSession.create({ shift, openingCash, openedBy: userRef(req.user) });
-    return ok(res, await withSummary(s.toObject()), `${SHIFT_LABEL[shift]} shift started`);
+    const s = await DrawerSession.create({ shift, counter, openingCash, openedBy: userRef(req.user) });
+    return ok(
+      res,
+      await withSummary(s.toObject()),
+      `${SHIFT_LABEL[shift]} shift started at the ${COUNTER_LABEL[counter]}`,
+    );
   } catch (err) {
-    if (err?.code === 11000) await alreadyOpen();
+    if (err?.code === 11000) await blockedBy(req.user, counter);
     throw err;
   }
 };
@@ -111,8 +171,8 @@ exports.move = async (req, res) => {
   const note = str(req.body.note);
   if (type === "out" && !note) invalid("Say what the cash was taken out for");
 
-  // Only the pharmacist on the shift (or an admin) handles its cash.
-  const s = await requireShift(req.user);
+  // Only the pharmacist on the cash counter (or an admin) handles its cash.
+  const s = await requireCashShift(req.user);
   if (type === "out") {
     const { expectedCash } = await summarize(s);
     if (amount > expectedCash) conflict(`Only Rs ${expectedCash.toFixed(2)} should be in the drawer`);
@@ -127,12 +187,21 @@ exports.move = async (req, res) => {
   return ok(res, await withSummary(updated), type === "in" ? "Cash added" : "Cash taken out");
 };
 
-// POST /drawer/close  { countedCash, note }   Close the shift: fixes the
-// figures and the difference. Only the pharmacist on it, or an admin.
+// POST /drawer/close  { countedCash, note, id? }   Close the shift: fixes the
+// figures and, at the cash counter, the difference. The pharmacist's own
+// shift; an admin closes the cash counter, or any open shift by id.
+// A bill counter counts no cash; its pending bills stay for the cash counter.
 exports.close = async (req, res) => {
-  const countedCash = money(req.body.countedCash, "Counted cash");
-  if (!(await DrawerSession.exists({ status: "open" }))) conflict("No shift is open");
-  const s = await requireShift(req.user);
+  const id = str(req.body.id);
+  let s;
+  if (id && req.user.role === USER_ROLE.ADMIN) {
+    s = await DrawerSession.findOne({ _id: objectId(id, "Shift"), status: "open" }).lean();
+    if (!s) conflict("That shift is not open");
+  } else {
+    s = await requireShift(req.user);
+  }
+  const isCash = counterOf(s) === "cash";
+  const countedCash = isCash ? money(req.body.countedCash, "Counted cash") : undefined;
   const closedAt = new Date();
   const summary = await summarize({ ...s, closedAt });
   const closed = await DrawerSession.findOneAndUpdate(
@@ -143,15 +212,14 @@ exports.close = async (req, res) => {
         closedAt,
         closedBy: userRef(req.user),
         summary,
-        countedCash,
-        difference: round2(countedCash - summary.expectedCash),
+        ...(isCash ? { countedCash, difference: round2(countedCash - summary.expectedCash) } : {}),
         note: str(req.body.note) || undefined,
       },
     },
     { new: true },
   ).lean();
   if (!closed) conflict("The shift was closed meanwhile");
-  return ok(res, closed, `${SHIFT_LABEL[closed.shift]} shift closed`);
+  return ok(res, { ...closed, counter: counterOf(closed) }, `${SHIFT_LABEL[closed.shift]} shift closed`);
 };
 
 // GET /drawer/:id   One session (for the history list).

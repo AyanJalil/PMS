@@ -4,7 +4,7 @@ import { ArrowUturnLeftIcon, MagnifyingGlassIcon } from '@heroicons/react/24/out
 import Modal from '../../components/Dialog/Modal';
 import useDebounce from '../../hooks/useDebounce';
 import { createReturn, getSale, getSales } from '../../services/sales';
-import { formatDateTime, formatMoney, newRequestId, todayISO } from '../../utils/common';
+import { formatDateTime, formatMoney, lineQtyText, newRequestId, todayISO } from '../../utils/common';
 import type { Sale, SaleReturn } from '../../types';
 
 // Customer return, all from the keyboard:
@@ -20,7 +20,13 @@ interface ReturnDialogProps {
   close: () => void;
 }
 
-const left = (l: Sale['items'][number]) => l.quantity - (l.returnedQty ?? 0);
+type SaleLine = Sale['items'][number];
+const left = (l: SaleLine) => l.quantity - (l.returnedQty ?? 0);
+// A line sold by the box: whole boxes come back as boxes, the loose units as units.
+const boxesLeft = (l: SaleLine) => (l.boxes ?? 0) - (l.returnedBoxes ?? 0);
+const looseLeft = (l: SaleLine) => (l.boxes ? left(l) - boxesLeft(l) * (l.packSize ?? 0) : left(l));
+const leftText = (l: SaleLine) =>
+  l.boxes ? lineQtyText({ quantity: left(l), boxes: boxesLeft(l), packSize: l.packSize }) || '0' : `${left(l)}`;
 
 const ReturnDialog = ({ isOpen, close }: ReturnDialogProps) => {
   const [step, setStep] = useState<'find' | 'items' | 'done'>('find');
@@ -31,12 +37,16 @@ const ReturnDialog = ({ isOpen, close }: ReturnDialogProps) => {
   const [highlight, setHighlight] = useState(0);
   const [sale, setSale] = useState<Sale | null>(null);
   const [qty, setQty] = useState<string[]>([]);
+  const [boxes, setBoxes] = useState<string[]>([]);
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
   const [done, setDone] = useState<{ sale: Sale; ret: SaleReturn } | null>(null);
   const requestId = useRef(newRequestId());
   const searchRef = useRef<HTMLInputElement>(null);
   const qtyRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const boxRefs = useRef<(HTMLInputElement | null)[]>([]);
+  // The first input of a line: boxes on a line sold by the box.
+  const firstInput = (i: number) => (sale?.items[i]?.boxes && boxesLeft(sale.items[i]) > 0 ? boxRefs : qtyRefs).current[i];
 
   // Fresh start each time it opens.
   useEffect(() => {
@@ -79,34 +89,56 @@ const ReturnDialog = ({ isOpen, close }: ReturnDialogProps) => {
     }
     setSale(res.data);
     setQty(res.data.items.map(() => ''));
+    setBoxes(res.data.items.map(() => ''));
     setReason('');
     requestId.current = newRequestId();
     setStep('items');
     const first = res.data.items.findIndex((l) => left(l) > 0);
-    setTimeout(() => qtyRefs.current[first]?.select(), 50);
+    const l0 = res.data.items[first];
+    setTimeout(() => (l0?.boxes && boxesLeft(l0) > 0 ? boxRefs : qtyRefs).current[first]?.select(), 50);
   };
 
-  const qtyNum = (i: number) => (qty[i]?.trim() === '' ? 0 : Number(qty[i]));
+  const num = (v: string | undefined) => (!v || v.trim() === '' ? 0 : Number(v));
+  const qtyNum = (i: number) => num(qty[i]);
+  const boxNum = (i: number) => (sale?.items[i]?.boxes ? num(boxes[i]) : 0);
+  // Units coming back on a line, boxes included.
+  const unitsBack = (i: number) => qtyNum(i) + boxNum(i) * (sale?.items[i]?.packSize ?? 0);
   const lineError = (i: number) => {
     if (!sale) return '';
+    const l = sale.items[i];
     const n = qtyNum(i);
-    if (!Number.isInteger(n) || n < 0) return 'Whole number';
-    if (n > left(sale.items[i])) return `Max ${left(sale.items[i])}`;
+    const b = boxNum(i);
+    if (!Number.isInteger(n) || n < 0 || !Number.isInteger(b) || b < 0) return 'Whole number';
+    if (l.boxes) {
+      if (b > boxesLeft(l)) return `Max ${boxesLeft(l)} box`;
+      if (n > looseLeft(l)) return `Max ${looseLeft(l)} loose`;
+    }
+    if (unitsBack(i) > left(l)) return `Max ${left(l)}`;
     return '';
   };
   const lineRefund = (i: number) => {
     const l = sale!.items[i];
-    const n = qtyNum(i);
+    const n = unitsBack(i);
     if (lineError(i) || n === 0) return 0;
-    // Returning all that is left refunds exactly what is left of the line.
-    return n === left(l) ? l.lineTotal - (l.returnedTotal ?? 0) : n * l.unitPrice;
+    // Returning all that is left refunds exactly what is left of the line;
+    // otherwise boxes at the box price, loose units at the unit price, less
+    // the line's share of a bill discount (as the server works it out).
+    const rest = l.lineTotal - (l.returnedTotal ?? 0);
+    if (n === left(l)) return rest;
+    const share = l.grossTotal ? l.lineTotal / l.grossTotal : 1;
+    return Math.min(rest, Math.round((boxNum(i) * (l.boxPrice ?? 0) + qtyNum(i) * l.unitPrice) * share * 100) / 100);
   };
   const refund = sale ? Math.round(sale.items.reduce((s, _, i) => s + lineRefund(i), 0) * 100) / 100 : 0;
-  const units = sale ? sale.items.reduce((s, _, i) => s + (lineError(i) ? 0 : qtyNum(i)), 0) : 0;
+  const units = sale ? sale.items.reduce((s, _, i) => s + (lineError(i) ? 0 : unitsBack(i)), 0) : 0;
   const hasError = !!sale && sale.items.some((_, i) => lineError(i));
 
   const setLine = (i: number, v: string) => setQty((q) => q.map((x, j) => (j === i ? v : x)));
-  const returnAll = () => sale && setQty(sale.items.map((l) => (left(l) > 0 ? String(left(l)) : '')));
+  const setLineBoxes = (i: number, v: string) => setBoxes((q) => q.map((x, j) => (j === i ? v : x)));
+  const returnAll = () => {
+    if (!sale) return;
+    setQty(sale.items.map((l) => (looseLeft(l) > 0 ? String(looseLeft(l)) : '')));
+    setBoxes(sale.items.map((l) => (l.boxes && boxesLeft(l) > 0 ? String(boxesLeft(l)) : '')));
+  };
 
   const submit = async () => {
     if (!sale || saving) return;
@@ -121,8 +153,8 @@ const ReturnDialog = ({ isOpen, close }: ReturnDialogProps) => {
     setSaving(true);
     const res = await createReturn(sale.id, {
       items: sale.items
-        .map((l, i) => ({ medicineId: l.medicineId, quantity: qtyNum(i) }))
-        .filter((x) => x.quantity > 0),
+        .map((l, i) => ({ medicineId: l.medicineId, quantity: qtyNum(i), ...(boxNum(i) ? { boxes: boxNum(i) } : {}) }))
+        .filter((x) => x.quantity > 0 || (x.boxes ?? 0) > 0),
       reason: reason.trim() || undefined,
       clientRequestId: requestId.current,
     });
@@ -154,14 +186,14 @@ const ReturnDialog = ({ isOpen, close }: ReturnDialogProps) => {
     }
   };
 
-  const onQtyKey = (i: number) => (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const onQtyKey = (i: number, col: 'qty' | 'box' = 'qty') => (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!sale) return;
     const open = sale.items.map((l, j) => (left(l) > 0 ? j : -1)).filter((j) => j >= 0);
     const at = open.indexOf(i);
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       const next = open[Math.max(0, Math.min(open.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)))];
-      qtyRefs.current[next]?.select();
+      ((col === 'box' && boxRefs.current[next]) || (col === 'qty' && qtyRefs.current[next]) || firstInput(next))?.select();
     } else if (e.key === 'a' || e.key === 'A') {
       e.preventDefault();
       returnAll();
@@ -259,17 +291,18 @@ const ReturnDialog = ({ isOpen, close }: ReturnDialogProps) => {
             {formatDateTime(sale.createdAt)}
             {sale.patient ? ` · ${sale.patient.name}` : ' · Walk-in'}
             {sale.doctor ? ` · ${sale.doctor.name}` : ''} · Total {formatMoney(sale.grandTotal)}
+            {(sale.discount ?? 0) > 0 ? ` (after ${formatMoney(sale.discount!)} discount: refunds are less the same share)` : ''}
           </div>
           <div className="overflow-x-auto rounded-lg border border-stroke dark:border-strokedark">
-            <table className="table-simple min-w-[560px] table-fixed tabular-nums">
+            <table className="table-simple min-w-[600px] table-fixed tabular-nums">
               <thead>
                 <tr>
                   <th>Medicine</th>
-                  <th className="w-16 text-right">Sold</th>
+                  <th className="w-20 text-right">Sold</th>
                   <th className="w-20 text-right">Can return</th>
                   <th className="w-24 text-right">Price</th>
-                  <th className="w-24">Return</th>
-                  <th className="w-28 text-right">Refund</th>
+                  <th className="w-28" title="Boxes · units">Return</th>
+                  <th className="w-24 text-right">Refund</th>
                 </tr>
               </thead>
               <tbody>
@@ -284,24 +317,47 @@ const ReturnDialog = ({ isOpen, close }: ReturnDialogProps) => {
                         </span>
                         <span className="block truncate text-xs text-body">{l.company}</span>
                       </td>
-                      <td className="text-right">{l.quantity}</td>
-                      <td className="text-right">{can}</td>
-                      <td className="text-right">{formatMoney(l.unitPrice)}</td>
+                      <td className="text-right">{lineQtyText(l)}</td>
+                      <td className="text-right">{leftText(l)}</td>
+                      <td className="text-right">
+                        {formatMoney(l.unitPrice)}
+                        {l.boxes ? <span className="block whitespace-nowrap text-xs text-body">box {l.boxPrice?.toFixed(2)}</span> : null}
+                      </td>
                       <td>
-                        <input
-                          ref={(el) => (qtyRefs.current[i] = el)}
-                          type="number"
-                          min={0}
-                          max={can}
-                          disabled={can === 0}
-                          className={`input py-1.5 ${err ? 'input-error' : ''}`}
-                          value={qty[i] ?? ''}
-                          placeholder="0"
-                          title={err || undefined}
-                          onChange={(e) => setLine(i, e.target.value)}
-                          onKeyDown={onQtyKey(i)}
-                          aria-label={`Return quantity of ${l.medicineName}`}
-                        />
+                        <div className="flex gap-1.5">
+                          {l.boxes ? (
+                            <input
+                              ref={(el) => (boxRefs.current[i] = el)}
+                              type="number"
+                              min={0}
+                              max={boxesLeft(l)}
+                              disabled={boxesLeft(l) === 0}
+                              className={`input w-1/2 px-2 py-1.5 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none ${err ? 'input-error' : ''}`}
+                              value={boxes[i] ?? ''}
+                              placeholder="Box"
+                              title={err || `Boxes of ${l.packSize}`}
+                              onChange={(e) => setLineBoxes(i, e.target.value)}
+                              onKeyDown={onQtyKey(i, 'box')}
+                              aria-label={`Boxes returned of ${l.medicineName}`}
+                            />
+                          ) : (
+                            <span className="w-1/2" aria-hidden />
+                          )}
+                          <input
+                            ref={(el) => (qtyRefs.current[i] = el)}
+                            type="number"
+                            min={0}
+                            max={looseLeft(l)}
+                            disabled={can === 0 || looseLeft(l) === 0}
+                            className={`input w-1/2 px-2 py-1.5 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none ${err ? 'input-error' : ''}`}
+                            value={qty[i] ?? ''}
+                            placeholder={l.boxes ? 'Unit' : '0'}
+                            title={err || undefined}
+                            onChange={(e) => setLine(i, e.target.value)}
+                            onKeyDown={onQtyKey(i)}
+                            aria-label={`Return quantity of ${l.medicineName}`}
+                          />
+                        </div>
                       </td>
                       <td className={`text-right font-medium ${err ? 'text-sm text-danger' : 'text-black dark:text-white'}`}>
                         {err || (lineRefund(i) ? formatMoney(lineRefund(i)) : '—')}

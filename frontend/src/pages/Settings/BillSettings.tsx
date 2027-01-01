@@ -9,11 +9,14 @@ import { RECEIPT_DEFAULTS } from '../../constants';
 import { getReceiptSettings, updateReceiptSettings } from '../../services/settings';
 import { formatDateTime } from '../../utils/common';
 import type { ReceiptSettings, Sale } from '../../types';
+import LogoField from './LogoField';
+import BillLayoutEditor from './BillLayoutEditor';
+import { normalizeLayout } from '../../utils/billLayout';
 
 // Admin: the text printed on every sale bill, with a live preview of the bill.
 
 type Form = Omit<ReceiptSettings, 'updatedAt' | 'updatedBy'>;
-type TextKey = Exclude<keyof Form, 'showBatch'>;
+type TextKey = Exclude<keyof Form, 'showBatch' | 'maxDiscountPercent' | 'logo' | 'layout'>;
 
 const FIELDS: { key: TextKey; label: string; hint: string; max: number; rows?: number }[] = [
   { key: 'name', label: 'Shop name *', hint: 'Big heading at the top of the bill', max: 40 },
@@ -32,6 +35,9 @@ const pick = (r: ReceiptSettings): Form => ({
   footer: r.footer,
   footerNote: r.footerNote,
   showBatch: r.showBatch,
+  logo: r.logo ?? '',
+  layout: normalizeLayout(r.layout),
+  maxDiscountPercent: r.maxDiscountPercent ?? 10,
 });
 
 // A made-up bill for the preview only.
@@ -43,8 +49,11 @@ const SAMPLE: Sale = {
   doctor: { id: 'd', name: 'Dr. Sample' },
   soldBy: { id: 'u', name: 'Pharmacist' },
   type: 'counter',
-  grandTotal: 460,
-  payment: { cash: 500, change: 40 },
+  subTotal: 460,
+  discount: 23,
+  discountPercent: 5,
+  grandTotal: 437,
+  payment: { cash: 500, change: 63 },
   items: [
     { medicineId: 'a', medicineName: 'Panadol', strength: '500mg', dosageForm: 'Tablet', company: '', formula: '', quantity: 20, unitPrice: 3, lineTotal: 60, batches: [{ batchNo: 'PN2601', expiryDate: '', quantity: 20 }] },
     { medicineId: 'b', medicineName: 'Augmentin', strength: '625mg', dosageForm: 'Tablet', company: '', formula: '', quantity: 6, unitPrice: 50, lineTotal: 300, batches: [{ batchNo: 'AG2512', expiryDate: '', quantity: 6 }] },
@@ -75,9 +84,12 @@ const BillSettings = () => {
 
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm({ ...form, [k]: v });
   const nameMissing = !form.name.trim();
+  const maxBad =
+    !Number.isFinite(form.maxDiscountPercent) || form.maxDiscountPercent < 0 || form.maxDiscountPercent > 100;
 
   const save = async () => {
     if (nameMissing) return toast.error('Shop name is required');
+    if (maxBad) return toast.error('Highest discount must be between 0 and 100%');
     setSaving(true);
     const res = await updateReceiptSettings(form);
     setSaving(false);
@@ -92,7 +104,7 @@ const BillSettings = () => {
     <>
       <Breadcrumb
         pageName="Bill Settings"
-        subtitle="The text printed on every sale bill. Changes show on the right as you type."
+        subtitle="The logo and text printed on every sale bill, and the highest POS discount. The preview on the right is the printed size."
         actions={
           <button className="btn-outline" onClick={() => window.print()}>
             <PrinterIcon className="h-4 w-4" /> Test print
@@ -102,6 +114,7 @@ const BillSettings = () => {
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_380px]">
         <div className="no-print card flex flex-col gap-4 p-6">
+          <LogoField value={form.logo} onChange={(v) => set('logo', v)} />
           {FIELDS.map(({ key, label, hint, max, rows }) => {
             const value = form[key];
             const props = {
@@ -124,6 +137,8 @@ const BillSettings = () => {
             );
           })}
 
+          <BillLayoutEditor value={form.layout} onChange={(v) => set('layout', v)} />
+
           <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-stroke p-3 dark:border-strokedark">
             <input
               type="checkbox"
@@ -141,6 +156,25 @@ const BillSettings = () => {
             </span>
           </label>
 
+          <div>
+            <label className="label" htmlFor="max-discount">
+              Highest discount at the POS (%)
+            </label>
+            <input
+              id="max-discount"
+              type="number"
+              min={0}
+              max={100}
+              step="any"
+              className={`input max-w-40 ${maxBad ? 'input-error' : ''}`}
+              value={Number.isFinite(form.maxDiscountPercent) ? form.maxDiscountPercent : ''}
+              onChange={(e) => set('maxDiscountPercent', e.target.value === '' ? NaN : Number(e.target.value))}
+            />
+            <p className="mt-1 text-xs text-body">
+              A sale cannot get more discount than this share of its bill. 0 turns discounts off.
+            </p>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-stroke pt-4 dark:border-strokedark">
             <p className="text-xs text-body">
               {saved.updatedAt
@@ -150,7 +184,7 @@ const BillSettings = () => {
             <div className="flex gap-3">
               <button
                 className="btn-outline"
-                onClick={() => setForm({ ...RECEIPT_DEFAULTS, name: form.name })}
+                onClick={() => setForm({ ...RECEIPT_DEFAULTS, name: form.name, logo: form.logo, layout: form.layout, maxDiscountPercent: form.maxDiscountPercent })}
                 type="button"
               >
                 Default text
@@ -165,7 +199,7 @@ const BillSettings = () => {
               <button
                 className="btn-primary"
                 onClick={save}
-                disabled={!changed || saving || nameMissing}
+                disabled={!changed || saving || nameMissing || maxBad}
               >
                 {saving ? 'Saving…' : 'Save'}
               </button>

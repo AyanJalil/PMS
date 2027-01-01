@@ -3,9 +3,9 @@ import { createPortal } from 'react-dom';
 import { toast } from 'react-toastify';
 import Modal from '../../components/Dialog/Modal';
 import ShiftReport, { differenceText } from '../../components/ShiftReport';
-import { SHIFT, cashSalesOf, nonCashOf } from '../../constants';
+import { COUNTER, SHIFT, cashSalesOf, counterOf, nonCashOf } from '../../constants';
 import { addDrawerMove, closeDrawer, getDrawer } from '../../services/drawer';
-import { formatDateTime, formatMoney, newRequestId } from '../../utils/common';
+import { daysBetween, formatDateTime, formatMoney, newRequestId } from '../../utils/common';
 import type { DrawerSession } from '../../types';
 
 // The open shift and its cash drawer: what should be in the drawer now, cash
@@ -79,8 +79,27 @@ const ShiftDialog = ({ isOpen, close, onChanged }: ShiftDialogProps) => {
   const num = amount.trim() === '' ? NaN : Number(amount);
   const amountBad = !Number.isFinite(num) || num < 0;
 
+  const isBill = counterOf(session) === 'bill';
+
+  // A bill counter closes with nothing to count.
+  const closeBill = async () => {
+    if (saving || !session) return;
+    setSaving(true);
+    const res = await closeDrawer(undefined, note.trim() || undefined);
+    setSaving(false);
+    if (!res.success) {
+      toast.error(res.message);
+      return;
+    }
+    toast.success(res.message ?? 'Shift closed');
+    setClosed(res.data);
+    setSession(null);
+    onChanged(null);
+  };
+
   const submit = async () => {
     if (saving || !session) return;
+    if (isBill) return closeBill();
     if (amountBad) {
       toast.error('Type an amount');
       return;
@@ -148,14 +167,14 @@ const ShiftDialog = ({ isOpen, close, onChanged }: ShiftDialogProps) => {
           closed
             ? 'Shift closed'
             : session
-              ? `${SHIFT[session.shift].label} · ${session.openedBy.name}`
+              ? `${SHIFT[session.shift].label} · ${COUNTER[counterOf(session)].label} · ${session.openedBy.name}`
               : 'Shift'
         }
         subtitle={
           closed
             ? 'This record is saved under Shift Closings'
             : session
-              ? `Started ${formatDateTime(session.openedAt)}`
+              ? `Started ${formatDateTime(session.openedAt)}${daysBetween(session.openedAt) > 0 ? ' · ran past midnight' : ''}`
               : undefined
         }
         size="lg"
@@ -184,6 +203,41 @@ const ShiftDialog = ({ isOpen, close, onChanged }: ShiftDialogProps) => {
           <p className="py-8 text-center text-sm text-body">
             No shift is open.
           </p>
+        ) : isBill ? (
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+            <div>
+              <Row label="Bills sent" value={String(s!.billsCount ?? 0)} />
+              <Row label="Paid at the cash counter" value={String(s!.billsPaid ?? 0)} tone="text-success" />
+              <Row label="Still waiting" value={String(s!.billsPending ?? 0)} />
+              <Row label="Cancelled" value={String(s!.billsCancelled ?? 0)} tone="text-danger" />
+              <div className="mt-2 border-t-2 border-black pt-2 dark:border-white">
+                <Row label="Bills total" value={formatMoney(s!.billsTotal ?? 0)} strong />
+              </div>
+              <p className="mt-3 text-xs text-body">
+                The bill counter has no drawer: the money is with the cash counter.
+              </p>
+            </div>
+            <div className="flex flex-col gap-3">
+              <div>
+                <label className="label">Note (optional)</label>
+                <input
+                  autoFocus
+                  className="input"
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  onKeyDown={onEnter}
+                />
+              </div>
+              <button className="btn-danger" onClick={closeBill} disabled={saving}>
+                {saving ? 'Saving…' : 'Close shift'} <kbd className="kbd ml-1">Enter</kbd>
+              </button>
+              <p className="text-xs text-body">
+                {s!.billsPending
+                  ? `${s!.billsPending} bill(s) still wait at the cash counter; they stay payable after you close.`
+                  : 'After closing, start a new shift to make bills again.'}
+              </p>
+            </div>
+          </div>
         ) : (
           <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
             <div>

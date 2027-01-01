@@ -7,9 +7,9 @@ import Breadcrumb from '../../components/Breadcrumbs/Breadcrumb';
 import GlobalTable from '../../components/Tables/GlobalTable';
 import Modal from '../../components/Dialog/Modal';
 import ShiftReport, { differenceText } from '../../components/ShiftReport';
-import { SHIFT, cashSalesOf } from '../../constants';
-import { getDrawerHistory } from '../../services/drawer';
-import { formatDateTime, formatMoney, todayISO } from '../../utils/common';
+import { COUNTER, SHIFT, cashSalesOf, counterOf } from '../../constants';
+import { closeDrawer, getDrawerHistory } from '../../services/drawer';
+import { daysBetween, formatDate, formatDateTime, formatMoney, shiftDays, todayISO } from '../../utils/common';
 import useStore from '../../store/store';
 import type { DrawerSession } from '../../types';
 
@@ -31,6 +31,22 @@ const ShiftClosings = () => {
   const [rows, setRows] = useState<DrawerSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [view, setView] = useState<DrawerSession | null>(null);
+  const [closing, setClosing] = useState(false);
+  const [reload, setReload] = useState(0);
+
+  // An admin closes a bill counter left open (the cash counter is closed at the POS).
+  const closeBillShift = async (s: DrawerSession) => {
+    setClosing(true);
+    const res = await closeDrawer(undefined, undefined, s.id);
+    setClosing(false);
+    if (!res.success) {
+      toast.error(res.message);
+      return;
+    }
+    toast.success(res.message ?? 'Shift closed');
+    setView(res.data);
+    setReload((n) => n + 1);
+  };
 
   useEffect(() => {
     if (from > to) return;
@@ -43,40 +59,70 @@ const ShiftClosings = () => {
       }
       setRows(res.data);
     });
-  }, [from, to]);
+  }, [from, to, reload]);
 
   const closed = rows.filter((r) => r.status === 'closed');
+  const isBill = (r: DrawerSession) => counterOf(r) === 'bill';
+  // A bill counter has no drawer: its cash columns stay empty.
+  const cashOnly = (r: DrawerSession, text: string) => (isBill(r) ? '—' : text);
   const short = closed.reduce((s, r) => s + Math.min(0, r.difference ?? 0), 0);
   const over = closed.reduce((s, r) => s + Math.max(0, r.difference ?? 0), 0);
 
   const columns: TableColumn<DrawerSession>[] = [
     {
       name: 'Shift',
-      grow: 1.4,
+      width: '215px', // badge and dates on one line
       sortable: true,
       selector: (r) => r.openedAt,
       cell: (r) => (
-        <div className="py-2">
-          <span className={`badge ${SHIFT[r.shift].className}`}>
-            {SHIFT[r.shift].label}
-          </span>
-          <span className="mt-1 block text-xs text-body">
-            {formatDateTime(r.openedAt)}
+        // One line: the shift and its day(s); the start time shows on hover.
+        <div
+          className="flex items-center gap-2 whitespace-nowrap"
+          title={`${shiftDays(r.openedAt, r.closedAt)} · started ${formatDateTime(r.openedAt)}`}
+        >
+          <span className={`badge ${SHIFT[r.shift].className}`}>{SHIFT[r.shift].label}</span>
+          <span className="text-xs font-medium text-black dark:text-white">
+            {formatDate(r.openedAt, 'dd MMM')}
+            {daysBetween(r.openedAt, r.closedAt) > 0
+              ? ` – ${formatDate(r.closedAt ?? new Date().toISOString(), 'dd MMM')}`
+              : ''}
           </span>
         </div>
       ),
     },
-    { name: 'Pharmacist', sortable: true, selector: (r) => r.openedBy.name },
+    {
+      name: 'Pharmacist',
+      sortable: true,
+      selector: (r) => r.openedBy.name,
+      cell: (r) => (
+        <span>
+          <span className="block">{r.openedBy.name}</span>
+          <span className={`mt-0.5 inline-block whitespace-nowrap rounded px-1.5 text-[10px] font-semibold ${COUNTER[counterOf(r)].className}`}>
+            {COUNTER[counterOf(r)].label}
+          </span>
+        </span>
+      ),
+    },
     {
       name: 'Closed',
       grow: 1.3,
       selector: (r) => r.closedAt ?? '',
       cell: (r) =>
         r.status === 'open' ? (
-          <span className="badge bg-success/15 text-success">Open now</span>
+          <span className="text-xs">
+            <span className="badge bg-success/15 text-success">Open now</span>
+            {daysBetween(r.openedAt) > 0 ? (
+              <span className="mt-1 block font-medium text-[#B45309]">Past midnight: close it</span>
+            ) : null}
+          </span>
         ) : (
           <span className="text-xs">
             {formatDateTime(r.closedAt)}
+            {r.closedAt && daysBetween(r.openedAt, r.closedAt) > 0 ? (
+              <span className="ml-1 rounded bg-warning/15 px-1 text-[10px] font-medium text-[#B45309]">
+                {daysBetween(r.openedAt, r.closedAt) === 1 ? 'next day' : `+${daysBetween(r.openedAt, r.closedAt)} days`}
+              </span>
+            ) : null}
             {r.closedBy && r.closedBy.id !== r.openedBy.id ? (
               <span className="block text-body">by {r.closedBy.name}</span>
             ) : null}
@@ -87,13 +133,23 @@ const ShiftClosings = () => {
       name: 'Opening',
       right: true,
       selector: (r) => r.openingCash,
-      format: (r) => formatMoney(r.openingCash),
+      format: (r) => cashOnly(r, formatMoney(r.openingCash)),
     },
     {
       name: 'Sales',
       right: true,
       selector: (r) => r.summary.salesTotal,
-      cell: (r) => (
+      cell: (r) =>
+        isBill(r) ? (
+          <span className="whitespace-nowrap text-right">
+            <span className="block">
+              {formatMoney(r.summary.billsTotal ?? 0)} ({r.summary.billsCount ?? 0})
+            </span>
+            <span className="block text-xs text-body">
+              {r.summary.billsPaid ?? 0} paid · {r.summary.billsPending ?? 0} waiting
+            </span>
+          </span>
+        ) : (
         <span className="text-right">
           <span className="block">
             {formatMoney(r.summary.salesTotal)} ({r.summary.salesCount})
@@ -104,26 +160,26 @@ const ShiftClosings = () => {
             </span>
           )}
         </span>
-      ),
+        ),
     },
     {
       name: 'Refunds',
       right: true,
       selector: (r) => r.summary.refundsTotal,
-      format: (r) => formatMoney(r.summary.refundsTotal),
+      format: (r) => cashOnly(r, formatMoney(r.summary.refundsTotal)),
     },
     {
       name: 'In / out',
       right: true,
       selector: (r) => r.summary.cashIn - r.summary.cashOut,
       format: (r) =>
-        `+${formatMoney(r.summary.cashIn)} / −${formatMoney(r.summary.cashOut)}`,
+        cashOnly(r, `+${formatMoney(r.summary.cashIn)} / −${formatMoney(r.summary.cashOut)}`),
     },
     {
       name: 'Expected',
       right: true,
       selector: (r) => r.summary.expectedCash,
-      format: (r) => formatMoney(r.summary.expectedCash),
+      format: (r) => cashOnly(r, formatMoney(r.summary.expectedCash)),
     },
     {
       name: 'Counted',
@@ -137,7 +193,7 @@ const ShiftClosings = () => {
       sortable: true,
       selector: (r) => r.difference ?? 0,
       cell: (r) =>
-        r.status === 'open' ? (
+        r.status === 'open' || isBill(r) ? (
           <span className="text-bodydark2">—</span>
         ) : (
           <span
@@ -161,7 +217,7 @@ const ShiftClosings = () => {
       <div className="no-print">
         <Breadcrumb
           pageName="Shift Closings"
-          subtitle="Every shift, its cash drawer and its closing count"
+          subtitle="Every shift: cash counters with their drawer and closing count, bill counters with their bills"
         />
 
         <div
@@ -242,7 +298,7 @@ const ShiftClosings = () => {
       <Modal
         isOpen={!!view}
         close={() => setView(null)}
-        title={view ? `${SHIFT[view.shift].label} · ${view.openedBy.name}` : ''}
+        title={view ? `${SHIFT[view.shift].label} · ${COUNTER[counterOf(view)].label} · ${view.openedBy.name}` : ''}
         subtitle={view ? formatDateTime(view.openedAt) : undefined}
         size="md"
       >
@@ -253,6 +309,11 @@ const ShiftClosings = () => {
               <button className="btn-outline" onClick={() => setView(null)}>
                 Close
               </button>
+              {isAdmin && view.status === 'open' && isBill(view) && (
+                <button className="btn-danger" disabled={closing} onClick={() => closeBillShift(view)}>
+                  {closing ? 'Closing…' : 'Close this shift'}
+                </button>
+              )}
               <button className="btn-primary" onClick={() => window.print()}>
                 Print
               </button>

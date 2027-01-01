@@ -4,6 +4,7 @@
 // changes behind (the same all-or-nothing rule the real API needs, SRS §10).
 import { addDays, format, setDate, setHours, setMinutes, subDays, subMonths } from 'date-fns';
 import type {
+  Bill,
   Batch,
   PurchaseRequest,
   Medicine,
@@ -16,7 +17,7 @@ import type {
 } from '../../types';
 
 export const DB_KEY = 'pharmacy-mock-db';
-const DB_VERSION = 7; // 2: pharmacist role; 3: doctor records; 5: purchase requests made from doctor sales; 6: vendor; 7: vendor bill and payment
+const DB_VERSION = 8; // 2: pharmacist role; 3: doctor records; 5: purchase requests made from doctor sales; 6: vendor; 7: vendor bill and payment; 8: vendor companies and prices
 
 export interface UserRecord {
   id: string;
@@ -27,8 +28,18 @@ export interface UserRecord {
   isActive: boolean;
   lastLoginAt: string | null;
   createdBy: string | null;
+  companies?: string[]; // vendors: the companies they supply
   createdAt: string;
   updatedAt: string;
+}
+
+// What one vendor charges for one medicine, per unit; isDefault: picked for it.
+export interface VendorPriceRecord {
+  vendorId: string;
+  medicineId: string;
+  price: number | null;
+  isDefault: boolean;
+  source: 'admin' | 'bill';
 }
 
 export type MedicineRecord = Omit<
@@ -44,9 +55,11 @@ export interface DB {
   sales: Sale[];
   purchaseRequests: PurchaseRequest[];
   movements: StockMovement[];
-  counters: { invoice: number; purchaseRequest: number; return?: number };
+  counters: { invoice: number; purchaseRequest: number; return?: number; bill?: number };
   drawers?: DrawerSession[];
+  bills?: Bill[]; // from the bill counter, paid at the cash counter
   receipt?: ReceiptSettings; // bill text the admin saved
+  vendorPrices?: VendorPriceRecord[];
   processed: Record<string, string>; // clientRequestId -> created record id
 }
 
@@ -142,11 +155,12 @@ export const seedDB = (): DB => {
   const pharmacist = account('u_pharmacist', 'Sana Pharmacist', 'pharmacist@pharmacy.com', 'pharma123', 'pharmacist');
   const doctor = account('u_doctor', 'Dr. Kamran Malik', 'doctor@pharmacy.com', 'doctor123', 'doctor');
   const doctor2 = account('u_doctor2', 'Dr. Hina Javed', 'hina@pharmacy.com', 'doctor123', 'doctor');
-  const vendor = account('u_vendor', 'Medi Supplies Co.', 'vendor@pharmacy.com', 'vendor123', 'vendor');
+  const vendor = { ...account('u_vendor', 'Medi Supplies Co.', 'vendor@pharmacy.com', 'vendor123', 'vendor'), companies: ['Abbott', 'Getz Pharma', 'GSK', 'Merck', 'Sanofi', 'Searle'] };
+  const vendor2 = { ...account('u_vendor2', 'Zenith Distributors', 'zenith@pharmacy.com', 'vendor123', 'vendor'), companies: ['Abbott', 'GSK', 'Hilton Pharma', 'Pfizer', 'Reckitt'] };
 
   const db: DB = {
     version: DB_VERSION,
-    users: [admin, pharmacist, doctor, doctor2, vendor],
+    users: [admin, pharmacist, doctor, doctor2, vendor, vendor2],
     medicines: [],
     patients: [],
     sales: [],

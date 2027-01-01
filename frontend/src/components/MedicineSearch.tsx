@@ -4,7 +4,7 @@ import ClickOutside from './ClickOutside';
 import { StockBadge } from './StatusBadge';
 import useDebounce from '../hooks/useDebounce';
 import { getMedicines } from '../services/medicines';
-import { formatMoney, medicineLabel } from '../utils/common';
+import { formatMoney, hasBox, medicineLabel } from '../utils/common';
 import type { Medicine } from '../types';
 
 interface MedicineSearchProps {
@@ -91,6 +91,9 @@ const MedicineSearch = ({
                   <span className="flex shrink-0 flex-col items-end gap-1">
                     <span className="text-sm font-medium text-black dark:text-white">
                       {formatMoney(m.salePrice)}
+                      {hasBox(m) && m.boxPrice != null && (
+                        <span className="font-normal text-body"> · box {formatMoney(m.boxPrice)}</span>
+                      )}
                     </span>
                     {added ? (
                       <span className="badge bg-meta-5/10 text-meta-5">Added</span>

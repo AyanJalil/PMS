@@ -72,7 +72,7 @@ and rules) is `src/services/mock/server.ts`.
 | GET | `medicines/:id` | both | Includes computed `availableQty`, `expiredQty`, `nearExpiryQty`, `nearestExpiry`, `isLowStock` |
 | POST | `medicines` | staff | Optional `openingBatch { batchNo, expiryDate, quantity }` |
 | PUT | `medicines/:id` | staff | Price change appended to `priceHistory` |
-| POST | `medicines/:id/receive` | staff | `{ batchNo, expiryDate, quantity, purchaseCost?, note? }` |
+| POST | `medicines/:id/receive` | staff | `{ batchNo, expiryDate, quantity, unit?, purchaseCost?, note? }` (`unit: box`: quantity in boxes, cost per box) |
 | GET | `medicines/:id/movements` | staff | Stock ledger; sale rows carry `refId` / `refNo` (invoice) |
 | GET / POST | `patients?search=` / `patients` | both | Duplicate name+phone or ID → 409 |
 | PUT | `patients/:id` | staff | |
@@ -105,6 +105,7 @@ and rules) is `src/services/mock/server.ts`.
 ### Rules the backend must keep
 
 - Only `POST sales` reduces stock, inside one transaction with the sale, invoice and stock movements.
+  Boxes: a medicine with "Units per box" (and optionally a box sale price) can be sold, returned, ordered and received by the box; stock stays in units. On the POS a box line has a Box and a Unit field ("2b*pan" adds 2 boxes, "/" types boxes); the bill prints "2 bx" plus the loose units. Vendor orders and doctor requests pick Unit or Box per line; the vendor bills per box, and receiving turns boxes into units at box price / units per box, with a box sale price field.
   Receiving a vendor order puts every bill line into the stock: a batch per line (quantity, batch no. defaulting to the order number, expiry date) at the bill price. A doctor's request does not change stock; that delivery is entered with "Receive stock".
 - Stock is deducted first-expiry-first-out from non-expired batches only; expired stock is never sold.
 - Reject any line asking for more than the available quantity (409).

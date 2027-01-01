@@ -7,11 +7,12 @@ interface BreadcrumbProps {
   subtitle?: ReactNode;
   back?: { to: string; label: string };
   actions?: ReactNode;
+  compact?: boolean; // less space below, for pages that fit the screen
 }
 
 // Page heading used at the top of every screen.
-const Breadcrumb = ({ pageName, subtitle, back, actions }: BreadcrumbProps) => (
-  <div className="no-print mb-6">
+const Breadcrumb = ({ pageName, subtitle, back, actions, compact }: BreadcrumbProps) => (
+  <div className={`no-print ${compact ? 'mb-3' : 'mb-6'}`}>
     {back && (
       <Link
         to={back.to}
@@ -24,7 +25,7 @@ const Breadcrumb = ({ pageName, subtitle, back, actions }: BreadcrumbProps) => (
     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div>
         <h2 className="page-title">{pageName}</h2>
-        {subtitle && <div className="mt-1 text-sm text-body">{subtitle}</div>}
+        {subtitle && <div className={`${compact ? 'mt-0.5 text-xs' : 'mt-1 text-sm'} text-body`}>{subtitle}</div>}
       </div>
       {actions && <div className="flex flex-wrap gap-3">{actions}</div>}
     </div>

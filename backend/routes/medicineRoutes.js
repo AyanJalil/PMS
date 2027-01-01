@@ -18,7 +18,7 @@ router.use(verifyToken);
  *       - { in: query, name: field, schema: { type: string, enum: [any, name, company, formula] } }
  *       - { in: query, name: filter, schema: { type: string, enum: [all, available, low, out, near_expiry, expired] } }
  *   post:
- *     summary: Add a medicine, optionally with an opening batch (pharmacy staff)
+ *     summary: Add a medicine, optionally with an opening batch (unit box for a quantity in boxes). packSize (units per box) and packPrice (box sale price, empty for packSize x salePrice) let it be sold by the box (pharmacy staff)
  *     tags: [Medicines]
  *     security: [{ x-auth-token: [] }]
  */
@@ -46,7 +46,7 @@ router.put("/:id", allowRoles("admin", "pharmacist"), medicineController.update)
  * @swagger
  * /medicines/{id}/receive:
  *   post:
- *     summary: Receive stock into a batch (pharmacy staff)
+ *     summary: Receive stock into a batch. unit box - quantity in boxes, purchaseCost per box (pharmacy staff)
  *     tags: [Medicines]
  *     security: [{ x-auth-token: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]

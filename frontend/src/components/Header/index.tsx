@@ -9,8 +9,8 @@ import { getMe } from '../../services/auth';
 import { getDrawer } from '../../services/drawer';
 import { getReceiptSettings } from '../../services/settings';
 import { USE_MOCK } from '../../services/config';
-import { SHIFT } from '../../constants';
-import { formatMoney } from '../../utils/common';
+import { SHIFT, counterOf } from '../../constants';
+import { daysBetween, formatDate, formatMoney } from '../../utils/common';
 
 // How often the signed-in user's details and the open shift are re-read.
 const REFRESH_MS = 60_000;
@@ -80,9 +80,18 @@ const Header = (props: {
           <div className="ml-2 flex items-center gap-4">
           <LiveClock />
           {showShift && shift && (
-            <span className={`badge hidden sm:inline-flex ${SHIFT[shift.shift].className}`}>
-              {SHIFT[shift.shift].label} · {shift.openedBy.name} · Drawer{' '}
-              {formatMoney(shift.summary.expectedCash)}
+            <span
+              className={`badge hidden sm:inline-flex ${SHIFT[shift.shift].className} ${daysBetween(shift.openedAt) > 0 ? 'ring-1 ring-warning' : ''}`}
+              title={`Started ${formatDate(shift.openedAt, 'dd MMM yyyy, hh:mm a')}`}
+            >
+              {SHIFT[shift.shift].label} ·{' '}
+              {daysBetween(shift.openedAt) > 0
+                ? `since ${formatDate(shift.openedAt, 'dd MMM')}`
+                : formatDate(shift.openedAt, 'dd MMM')}{' '}
+              · {shift.openedBy.name} ·{' '}
+              {counterOf(shift) === 'bill'
+                ? `Bill counter · ${shift.summary.billsCount ?? 0} bills`
+                : `Cash counter · Drawer ${formatMoney(shift.summary.expectedCash)}`}
             </span>
           )}
           {showShift && shift === null && (

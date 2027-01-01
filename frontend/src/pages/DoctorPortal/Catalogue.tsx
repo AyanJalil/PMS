@@ -8,7 +8,7 @@ import GlobalTable from '../../components/Tables/GlobalTable';
 import { StockBadge } from '../../components/StatusBadge';
 import useDebounce from '../../hooks/useDebounce';
 import { getMedicines, MedicineSearchField } from '../../services/medicines';
-import { formatMoney } from '../../utils/common';
+import { formatMoney, hasBox } from '../../utils/common';
 import type { Medicine } from '../../types';
 
 const Catalogue = () => {
@@ -48,7 +48,22 @@ const Catalogue = () => {
     { name: 'Company', sortable: true, selector: (m) => m.company },
     { name: 'Formula', grow: 2, wrap: true, sortable: true, selector: (m) => m.formula },
     { name: 'Strength / form', selector: (m) => [m.strength, m.dosageForm].filter(Boolean).join(' · ') || '—' },
-    { name: 'Price', right: true, sortable: true, selector: (m) => m.salePrice, format: (m) => formatMoney(m.salePrice) },
+    {
+      name: 'Price',
+      right: true,
+      sortable: true,
+      selector: (m) => m.salePrice,
+      cell: (m) => (
+        <div className="py-2 text-right">
+          <p>{formatMoney(m.salePrice)}</p>
+          {hasBox(m) && m.boxPrice != null && (
+            <p className="text-xs text-body">
+              Box of {m.packSize}: {formatMoney(m.boxPrice)}
+            </p>
+          )}
+        </div>
+      ),
+    },
     {
       name: 'Available',
       sortable: true,

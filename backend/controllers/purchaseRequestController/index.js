@@ -12,6 +12,16 @@ const { findProcessed, markProcessed } = require("../../helpers/idempotency");
 const { addToBatch, userRef } = require("../../helpers/stock");
 const { nonNegative, objectId, positiveInt, required, searchRegex, str, validDate } = require("../../helpers/validate");
 const { runTxn } = require("../../helpers/txn");
+const { readPack, round4, unitSize } = require("../../helpers/pack");
+const { learnPrices } = require("../../helpers/vendorChoice");
+
+// Units in one of a line's quantity: its box size when ordered by the box.
+const sizeOf = (l) => (l.packSize >= 2 ? l.packSize : 1);
+// { packSize } for a line ordered by the box (unit "box"), else nothing.
+const packOf = (unit, medicine, label) => {
+  const n = unitSize(unit, medicine, label);
+  return n > 1 ? { packSize: n } : {};
+};
 
 const { CURRENT } = PurchaseRequest;
 
@@ -47,7 +57,7 @@ const SOURCE_QUERY = {
 
 const forStaff = (pr) => ({ ...pr, source: sourceOf(pr) });
 // Doctors see what is being bought, not what the pharmacy pays for it.
-const forDoctor = ({ bill, payment, priceUpdates, ...pr }) => ({ ...pr, source: sourceOf(pr) });
+const forDoctor = ({ bill, orderBill, payment, priceUpdates, plannedVendor, ...pr }) => ({ ...pr, source: sourceOf(pr) });
 // What a vendor sees: the order itself, not whose prescriptions it came from.
 const forVendor = (pr, lastPrices) => ({
   _id: pr._id,
@@ -55,8 +65,15 @@ const forVendor = (pr, lastPrices) => ({
   status: pr.status,
   vendor: pr.vendor,
   note: pr.note,
-  // lastPrice: what the pharmacy paid last time, a starting point for the bill.
-  items: pr.items.map(({ soldQty, ...l }) => (lastPrices ? { ...l, lastPrice: lastPrices.get(l.medicineId.toString()) ?? 0 } : l)),
+  // lastPrice: the old bill's price, the starting point for the vendor's bill
+  // (per box on a line ordered by the box). Orders sent before there was an
+  // old bill use what the pharmacy pays now.
+  items: pr.items.map(({ soldQty, ...l }) => {
+    const sent = pr.orderBill?.items.find((x) => x.medicineId.toString() === l.medicineId.toString());
+    if (sent) return { ...l, lastPrice: sent.unitPrice ?? 0 };
+    return lastPrices ? { ...l, lastPrice: round2((lastPrices.get(l.medicineId.toString()) ?? 0) * sizeOf(l)) } : l;
+  }),
+  orderBill: pr.orderBill ?? null,
   history: pr.history.filter((h) => h.status !== "pending"),
   orderedAt: pr.history.find((h) => h.status === "ordered")?.at ?? null,
   bill: pr.bill ?? null,
@@ -68,8 +85,36 @@ const isVendor = (req) => req.user.role === USER_ROLE.VENDOR;
 const isDoctorUser = (req) => req.user.role === USER_ROLE.DOCTOR;
 const show = (req, pr) => (isVendor(req) ? forVendor(pr) : isDoctorUser(req) ? forDoctor(pr) : forStaff(pr));
 const round2 = (n) => Math.round(n * 100) / 100;
+// The box price a new medicine starts with, for its price history.
+const added0 = (line, p) => (line.newPackSize && p.packPrice != null ? p.packPrice : undefined);
 
-// bill: [{ medicineId, unitPrice }], one for every line of the order.
+/**
+ * The old bill, written when an order is sent to a vendor: every line at the
+ * inventory's purchase cost (per box on a line ordered by the box). A new
+ * medicine has no cost yet: its price is null and it is left out of the total.
+ */
+async function orderBillOf(items, by) {
+  const ids = items.filter((l) => !l.newMedicine).map((l) => l.medicineId);
+  const meds = await Medicine.find({ _id: { $in: ids } }, { purchaseCost: 1 }).lean();
+  const cost = new Map(meds.map((m) => [m._id.toString(), m.purchaseCost]));
+  const lines = items.map((l) => {
+    const c = l.newMedicine ? undefined : cost.get(l.medicineId.toString());
+    const unitPrice = c == null ? null : round2(c * sizeOf(l));
+    return {
+      medicineId: l.medicineId,
+      medicineName: l.medicineName,
+      quantity: l.quantity,
+      ...(sizeOf(l) > 1 ? { packSize: l.packSize } : {}),
+      unitPrice,
+      amount: unitPrice == null ? null : round2(unitPrice * l.quantity),
+    };
+  });
+  return { items: lines, total: round2(lines.reduce((s, x) => s + (x.amount ?? 0), 0)), at: new Date(), by };
+}
+
+// bill: [{ medicineId, unitPrice }], one for every line of the order; a line
+// the vendor cannot supply: { medicineId, rejected: true, reason? }.
+const MAX_REASON = 120;
 function readBill(pr, input) {
   if (!Array.isArray(input) || input.length === 0) invalid("Enter the bill: a price for every medicine");
   const byId = new Map();
@@ -78,19 +123,45 @@ function readBill(pr, input) {
     if (byId.has(mid)) invalid("The same medicine is listed twice");
     byId.set(mid, p);
   }
-  const items = pr.items.map((l) => {
+  const rejected = [];
+  const priced = pr.items.map((l) => {
     const p = byId.get(l.medicineId.toString());
     if (!p) invalid(`Enter a price for ${l.medicineName}`);
     byId.delete(l.medicineId.toString());
+    if (p.rejected === true) {
+      const reason = str(p.reason);
+      if (reason.length > MAX_REASON) invalid(`Reason for ${l.medicineName} is too long (at most ${MAX_REASON} characters)`);
+      rejected.push({
+        medicineId: l.medicineId,
+        medicineName: l.medicineName,
+        company: l.company,
+        quantity: l.quantity,
+        ...(sizeOf(l) > 1 ? { packSize: l.packSize } : {}),
+        reason,
+      });
+      return null;
+    }
     const unitPrice = round2(nonNegative(p.unitPrice, `Price of ${l.medicineName}`));
     if (unitPrice <= 0) invalid(`Price of ${l.medicineName} must be more than 0`);
-    return { medicineId: l.medicineId, medicineName: l.medicineName, quantity: l.quantity, unitPrice, amount: round2(unitPrice * l.quantity) };
+    // unitPrice: per box on a line ordered by the box.
+    return {
+      medicineId: l.medicineId,
+      medicineName: l.medicineName,
+      quantity: l.quantity,
+      ...(sizeOf(l) > 1 ? { packSize: l.packSize } : {}),
+      unitPrice,
+      amount: round2(unitPrice * l.quantity),
+    };
   });
   if (byId.size) invalid("That medicine is not on this order");
-  return { items, total: round2(items.reduce((s, x) => s + x.amount, 0)) };
+  const items = priced.filter(Boolean);
+  if (items.length === 0) invalid("Every medicine is rejected: keep at least one on the bill, or ask the pharmacy to cancel the order");
+  return { items, rejected, total: round2(items.reduce((s, x) => s + x.amount, 0)) };
 }
 
-// prices: [{ medicineId, purchaseCost?, salePrice? }] for medicines on the request.
+// prices: [{ medicineId, purchaseCost?, salePrice?, packPrice? }] for medicines on
+// the request. packPrice: the box sale price; empty or null: units per box x
+// unit price; left out: unchanged.
 function readPrices(pr, input) {
   if (input == null) return [];
   if (!Array.isArray(input)) invalid("Prices must be a list");
@@ -105,13 +176,28 @@ function readPrices(pr, input) {
     const num = (v, label) => (v === undefined || v === null || v === "" ? undefined : nonNegative(v, `${label} of ${line.medicineName}`));
     const purchaseCost = num(p.purchaseCost, "Purchase cost");
     const salePrice = num(p.salePrice, "Sale price");
-    return { medicineId: mid, purchaseCost: purchaseCost === undefined ? undefined : Math.round(purchaseCost * 100) / 100, salePrice: salePrice === undefined ? undefined : Math.round(salePrice * 100) / 100 };
+    let packPrice;
+    if (p && "packPrice" in p) {
+      if (p.packPrice === null || p.packPrice === "") packPrice = null;
+      else {
+        packPrice = nonNegative(p.packPrice, `Box sale price of ${line.medicineName}`);
+        if (packPrice <= 0) invalid(`Box sale price of ${line.medicineName} must be more than 0`);
+      }
+    }
+    return {
+      medicineId: mid,
+      purchaseCost: purchaseCost === undefined ? undefined : Math.round(purchaseCost * 100) / 100,
+      salePrice: salePrice === undefined ? undefined : Math.round(salePrice * 100) / 100,
+      packPrice,
+    };
   });
 }
 
 // stock: [{ medicineId, batchNo?, expiryDate, quantity? }], one for each bill
 // line. Every line needs an expiry date; the batch number defaults to the
-// order number, the quantity to the bill's (0 leaves that line out).
+// order number, the quantity to the bill's (0 leaves that line out). On a line
+// ordered by the box the quantity is boxes: the stock gets boxes x packSize
+// units, at the box price / packSize each.
 function readStock(pr, input) {
   if (!Array.isArray(input) || input.length === 0)
     invalid("Enter the expiry date of each medicine received, so it can be added to the stock");
@@ -128,7 +214,16 @@ function readStock(pr, input) {
     if (isExpired(expiryDate)) invalid(`${l.medicineName}: that expiry date has passed`);
     const batchNo = str(x.batchNo) || pr.requestNo;
     if (batchNo.length > 40) invalid(`Batch number of ${l.medicineName} is too long`);
-    return { medicineId: mid, medicineName: l.medicineName, batchNo, expiryDate, quantity, purchaseCost: l.unitPrice };
+    const size = sizeOf(l);
+    return {
+      medicineId: mid,
+      medicineName: l.medicineName,
+      batchNo,
+      expiryDate,
+      quantity: quantity * size,
+      ...(size > 1 ? { boxes: quantity, packSize: size } : {}),
+      purchaseCost: round4(l.unitPrice / size),
+    };
   });
   if (byId.size) invalid("That medicine is not on this order's bill");
   const kept = lines.filter(Boolean);
@@ -170,11 +265,34 @@ const medLabel = (l) => [l.medicineName ?? l.name, l.strength].filter(Boolean).j
 
 // The admin's own order: medicines picked from the inventory, and new ones
 // not in it yet, sent straight to a vendor (status ordered). No doctor.
-// items: [{ medicineId, quantity } | { newMedicine: { name, company, formula, strength?, dosageForm? }, quantity }]
+// items: [{ medicineId, quantity, unit? } | { newMedicine: { name, company, formula, strength?, dosageForm?, packSize? }, quantity, unit? }]
+// unit "box": the quantity is boxes (the medicine needs a box size).
 async function createManual(req, res, key) {
   const vendor = await findVendor(req.body.vendorId);
-  const input = Array.isArray(req.body.items) ? req.body.items : [];
-  if (input.length === 0) invalid("Add at least one medicine");
+  const items = byCompany(await manualItems(req.body.items));
+  const by = userRef(req.user);
+  const pr = await PurchaseRequest.create({
+    requestNo: `PR-${pad(await nextSeq("purchaseRequest"), 4)}`,
+    source: "staff",
+    items,
+    note: str(req.body.note),
+    status: "ordered",
+    vendor: userRef(vendor),
+    orderBill: await orderBillOf(items, by),
+    createdBy: by,
+    history: [{ status: "ordered", at: new Date(), by }],
+  });
+  await markProcessed(key, req.user._id, "purchaseRequest", pr._id);
+  return ok(res, forStaff(pr.toObject()), `${pr.requestNo} sent to ${vendor.name}`);
+}
+
+// Grouped by company, so each supplier's part reads as one block.
+const byCompany = (items) =>
+  [...items].sort((a, b) => a.company.localeCompare(b.company) || a.medicineName.localeCompare(b.medicineName));
+
+// The lines of an order made by hand, checked, in the order given.
+async function manualItems(input) {
+  if (!Array.isArray(input) || input.length === 0) invalid("Add at least one medicine");
   const ids = input.filter((it) => !it?.newMedicine).map((it) => objectId(it?.medicineId, "Medicine"));
   if (new Set(ids).size !== ids.length) invalid("The same medicine is listed twice");
   const meds = await Medicine.find({ _id: { $in: ids } }).lean();
@@ -186,6 +304,7 @@ async function createManual(req, res, key) {
       const name = required(nm.name, "New medicine name");
       const dosageForm = str(nm.dosageForm);
       if (dosageForm && !DOSAGE_FORMS.includes(dosageForm)) invalid("Unknown dosage form");
+      const { packSize: newPackSize } = readPack({ packSize: nm.packSize });
       const line = {
         medicineId: new mongoose.Types.ObjectId(),
         medicineName: name,
@@ -195,6 +314,8 @@ async function createManual(req, res, key) {
         dosageForm,
         soldQty: 0,
         quantity: positiveInt(it.quantity, `Quantity for ${name}`),
+        ...packOf(it.unit, { packSize: newPackSize }, name),
+        ...(newPackSize ? { newPackSize } : {}),
         newMedicine: true,
       };
       const k = Medicine.keyFor(line.medicineName, line.company, line.strength);
@@ -213,26 +334,49 @@ async function createManual(req, res, key) {
       dosageForm: m.dosageForm,
       soldQty: 0,
       quantity: positiveInt(it.quantity, `Quantity for ${m.name}`),
+      ...packOf(it.unit, m, m.name),
     };
   });
   if (newKeys.size) {
     const dup = await Medicine.findOne({ key: { $in: [...newKeys.keys()] } }).lean();
     if (dup) conflict(`${medLabel(dup)} is already in the inventory: pick it from the list`);
   }
-  items.sort((a, b) => a.company.localeCompare(b.company) || a.medicineName.localeCompare(b.medicineName));
-  const by = userRef(req.user);
-  const pr = await PurchaseRequest.create({
-    requestNo: `PR-${pad(await nextSeq("purchaseRequest"), 4)}`,
-    source: "staff",
-    items,
-    note: str(req.body.note),
-    status: "ordered",
-    vendor: userRef(vendor),
-    createdBy: by,
-    history: [{ status: "ordered", at: new Date(), by }],
+  return items;
+}
+
+// The lines of a request made from a doctor's sales, checked, in the order given.
+async function doctorItems(input) {
+  if (!Array.isArray(input) || input.length === 0) invalid("Select at least one medicine");
+  const ids = input.map((it) => objectId(it?.medicineId, "Medicine"));
+  if (new Set(ids).size !== ids.length) invalid("The same medicine is listed twice");
+  const meds = await Medicine.find({ _id: { $in: ids } }).lean();
+  const byId = new Map(meds.map((m) => [m._id.toString(), m]));
+  return input.map((it, i) => {
+    const m = byId.get(ids[i]);
+    if (!m) notFound("Medicine");
+    const sold = Number(it.soldQty);
+    return {
+      medicineId: m._id,
+      medicineName: m.name,
+      company: m.company,
+      formula: m.formula,
+      strength: m.strength,
+      dosageForm: m.dosageForm,
+      soldQty: Number.isInteger(sold) && sold > 0 ? sold : 0,
+      quantity: positiveInt(it.quantity, `Quantity for ${m.name}`),
+      ...packOf(it.unit, m, m.name),
+    };
   });
-  await markProcessed(key, req.user._id, "purchaseRequest", pr._id);
-  return ok(res, forStaff(pr.toObject()), `${pr.requestNo} sent to ${vendor.name}`);
+}
+
+async function readDoctorPeriod(req) {
+  const isDoctor = req.user.role === USER_ROLE.DOCTOR;
+  const doctor = isDoctor ? req.user : await User.findById(objectId(req.body.doctorId, "Doctor")).lean();
+  if (!doctor || doctor.role !== USER_ROLE.DOCTOR) notFound("Doctor");
+  const from = validDate(req.body.from, "From");
+  const to = validDate(req.body.to, "To");
+  if (from > to) invalid("From date must be before To date");
+  return { doctor, from, to };
 }
 
 // GET /purchase-requests/doctors  (staff)
@@ -343,35 +487,8 @@ exports.create = async (req, res) => {
   // A doctor always requests in their own name, whatever doctorId says.
   const isDoctor = req.user.role === USER_ROLE.DOCTOR;
   if (!isDoctor && !str(req.body.doctorId)) return createManual(req, res, key);
-  const doctor = isDoctor ? req.user : await User.findById(objectId(req.body.doctorId, "Doctor")).lean();
-  if (!doctor || doctor.role !== USER_ROLE.DOCTOR) notFound("Doctor");
-  const from = validDate(req.body.from, "From");
-  const to = validDate(req.body.to, "To");
-  if (from > to) invalid("From date must be before To date");
-
-  const input = Array.isArray(req.body.items) ? req.body.items : [];
-  if (input.length === 0) invalid("Select at least one medicine");
-  const ids = input.map((it) => objectId(it?.medicineId, "Medicine"));
-  if (new Set(ids).size !== ids.length) invalid("The same medicine is listed twice");
-  const meds = await Medicine.find({ _id: { $in: ids } }).lean();
-  const byId = new Map(meds.map((m) => [m._id.toString(), m]));
-  const items = input.map((it, i) => {
-    const m = byId.get(ids[i]);
-    if (!m) notFound("Medicine");
-    const sold = Number(it.soldQty);
-    return {
-      medicineId: m._id,
-      medicineName: m.name,
-      company: m.company,
-      formula: m.formula,
-      strength: m.strength,
-      dosageForm: m.dosageForm,
-      soldQty: Number.isInteger(sold) && sold > 0 ? sold : 0,
-      quantity: positiveInt(it.quantity, `Quantity for ${m.name}`),
-    };
-  });
-  // Grouped by company, so each supplier's part reads as one block.
-  items.sort((a, b) => a.company.localeCompare(b.company) || a.medicineName.localeCompare(b.medicineName));
+  const { doctor, from, to } = await readDoctorPeriod(req);
+  const items = byCompany(await doctorItems(req.body.items));
 
   const by = userRef(req.user);
   const pr = await PurchaseRequest.create({
@@ -386,6 +503,83 @@ exports.create = async (req, res) => {
   });
   await markProcessed(key, req.user._id, "purchaseRequest", pr._id);
   return ok(res, show(req, pr.toObject()), `Purchase request ${pr.requestNo} created`);
+};
+
+// POST /purchase-requests/split  (admin)
+// The same body as POST /purchase-requests, but each line has its own
+// vendorId (its default or cheapest vendor, or the admin's choice): one
+// request per vendor.
+//   with doctorId: pending requests from the doctor's sales, each for one
+//     vendor (plannedVendor); lines with no vendor make one request without.
+//   without: orders sent straight to each vendor; every line needs a vendor.
+// Everything is checked before anything is made. A retry with the same
+// clientRequestId returns what was made the first time.
+exports.createSplit = async (req, res) => {
+  const key = str(req.body.clientRequestId);
+  const fromDoctor = !!str(req.body.doctorId);
+  const input = Array.isArray(req.body.items) ? req.body.items : [];
+  if (input.length === 0) invalid("Add at least one medicine");
+  const vendorOf = input.map((it) => str(it?.vendorId));
+  if (!fromDoctor && vendorOf.some((v) => !v)) invalid("Choose a vendor for every medicine");
+  const vendors = new Map();
+  for (const v of new Set(vendorOf.filter(Boolean))) vendors.set(v, await findVendor(v));
+  const period = fromDoctor ? await readDoctorPeriod(req) : null;
+  const all = fromDoctor ? await doctorItems(input) : await manualItems(input);
+  const groups = new Map(); // vendorId ('' = none) -> lines, in the order first named
+  all.forEach((line, i) => {
+    const g = groups.get(vendorOf[i]) ?? [];
+    g.push(line);
+    groups.set(vendorOf[i], g);
+  });
+
+  const by = userRef(req.user);
+  const note = str(req.body.note);
+  const made = [];
+  for (const [v, lines] of groups) {
+    const gkey = key ? `${key}#${v || "none"}` : "";
+    const prev = await findProcessed(gkey, req.user._id);
+    if (prev) {
+      made.push(await PurchaseRequest.findById(prev).lean());
+      continue;
+    }
+    const vendor = v ? vendors.get(v) : null;
+    const items = byCompany(lines);
+    const requestNo = `PR-${pad(await nextSeq("purchaseRequest"), 4)}`;
+    const pr = await PurchaseRequest.create(
+      fromDoctor
+        ? {
+            requestNo,
+            source: "staff",
+            doctor: userRef(period.doctor),
+            period: { from: period.from, to: period.to },
+            items,
+            note,
+            ...(vendor ? { plannedVendor: userRef(vendor) } : {}),
+            createdBy: by,
+            history: [{ status: "pending", at: new Date(), by }],
+          }
+        : {
+            requestNo,
+            source: "staff",
+            items,
+            note,
+            status: "ordered",
+            vendor: userRef(vendor),
+            orderBill: await orderBillOf(items, by),
+            createdBy: by,
+            history: [{ status: "ordered", at: new Date(), by }],
+          },
+    );
+    await markProcessed(gkey, req.user._id, "purchaseRequest", pr._id);
+    made.push(pr.toObject());
+  }
+  const who = (p) => p.vendor?.name ?? p.plannedVendor?.name ?? "no vendor";
+  const msg = fromDoctor
+    ? made.length === 1
+      ? `Purchase request ${made[0].requestNo} created (${who(made[0])})`
+      : `${made.length} purchase requests created: ${made.map((p) => `${p.requestNo} (${who(p)})`).join(", ")}`
+    : made.map((p) => `${p.requestNo} sent to ${p.vendor.name}`).join(" · ");
+  return ok(res, made.map(forStaff), msg);
 };
 
 // PUT /purchase-requests/:id/status  { status, ... }
@@ -413,15 +607,26 @@ exports.updateStatus = async (req, res) => {
   const set = { status };
   if (!pr.source) set.source = source;
   // Ordering means sending it to one vendor.
-  if (status === "ordered") set.vendor = userRef(await findVendor(req.body.vendorId));
+  if (status === "ordered") {
+    // The vendor it was made for, unless the admin picks another.
+    set.vendor = userRef(await findVendor(str(req.body.vendorId) || pr.plannedVendor?._id?.toString()));
+    set.orderBill = await orderBillOf(pr.items, userRef(req.user));
+  }
   if (status === "dispatched") set.bill = { ...readBill(pr, req.body.bill), at: new Date(), by: userRef(req.user) };
   // Receiving a vendor order: the bill's prices become the purchase cost.
   let prices = [];
   let stock = null; // lines to put into the inventory (vendor orders)
   if (status === "received" && source === "staff") {
     if (!pr.bill) conflict("This order has no bill from the vendor yet");
-    const sale = new Map(readPrices(pr, req.body.prices).map((p) => [p.medicineId, p.salePrice]));
-    prices = pr.bill.items.map((l) => ({ medicineId: l.medicineId.toString(), purchaseCost: l.unitPrice, salePrice: sale.get(l.medicineId.toString()) }));
+    const asked = new Map(readPrices(pr, req.body.prices).map((p) => [p.medicineId, p]));
+    const sale = new Map([...asked].map(([k, p]) => [k, p.salePrice]));
+    // The bill's price is per box on a line ordered by the box: the cost is per unit.
+    prices = pr.bill.items.map((l) => ({
+      medicineId: l.medicineId.toString(),
+      purchaseCost: round4(l.unitPrice / sizeOf(l)),
+      salePrice: sale.get(l.medicineId.toString()),
+      packPrice: asked.get(l.medicineId.toString())?.packPrice,
+    }));
     // A medicine whose cost changed on the bill needs a new sale price too.
     const meds = await Medicine.find({ _id: { $in: prices.map((p) => p.medicineId) } }, { name: 1, purchaseCost: 1, salePrice: 1 }).lean();
     const byId = new Map(meds.map((m) => [m._id.toString(), m]));
@@ -432,7 +637,9 @@ exports.updateStatus = async (req, res) => {
     if (missing.length)
       invalid(`Set a new sale price for ${missing.join(", ")}: the cost changed on the bill`);
     // New medicines join the inventory now, so they need a sale price.
-    const fresh = pr.items.filter((l) => l.newMedicine && !byId.has(l.medicineId.toString()));
+    // Only what is on the bill arrives: a rejected line is left out.
+    const onBill = new Set(pr.bill.items.map((l) => l.medicineId.toString()));
+    const fresh = pr.items.filter((l) => l.newMedicine && onBill.has(l.medicineId.toString()) && !byId.has(l.medicineId.toString()));
     const unpriced = fresh.filter((l) => !(sale.get(l.medicineId.toString()) > 0)).map((l) => l.medicineName);
     if (unpriced.length) invalid(`Set a sale price for the new medicine(s) ${unpriced.join(", ")}`);
     const taken = await Medicine.findOne({ key: { $in: fresh.map((l) => Medicine.keyFor(l.medicineName, l.company, l.strength)) } }).lean();
@@ -455,6 +662,13 @@ exports.updateStatus = async (req, res) => {
     ).lean();
     if (!u) conflict("This purchase request was changed by someone else. Reload and try again.");
     if (prices.length === 0) return u;
+    // The bill is what this vendor charges now: their price list follows it.
+    await learnPrices(
+      pr.vendor?._id,
+      prices.map((p) => ({ medicineId: p.medicineId, price: p.purchaseCost })),
+      userRef(req.user),
+      session,
+    );
     const done = [];
     const finish = async () => {
       // Stock goes in after the prices, so new medicines exist by then.
@@ -477,9 +691,13 @@ exports.updateStatus = async (req, res) => {
           dosageForm: line.dosageForm,
           purchaseCost: p.purchaseCost,
           salePrice: p.salePrice,
+          packSize: line.newPackSize ?? 0,
+          packPrice: line.newPackSize ? (p.packPrice ?? null) : null,
           minStock: 0,
           key: Medicine.keyFor(line.medicineName, line.company, line.strength),
-          priceHistory: [{ changedBy: req.user.name, purchaseCost: p.purchaseCost, salePrice: p.salePrice }],
+          priceHistory: [
+            { changedBy: req.user.name, purchaseCost: p.purchaseCost, salePrice: p.salePrice, packPrice: added0(line, p) },
+          ],
         });
         await added.save({ session });
         done.push({
@@ -489,6 +707,7 @@ exports.updateStatus = async (req, res) => {
           purchaseCost: added.purchaseCost,
           oldSalePrice: 0,
           salePrice: added.salePrice,
+          ...(added.packPrice != null ? { packPrice: added.packPrice } : {}),
           stockUpdated: 0,
           added: true,
         });
@@ -503,10 +722,21 @@ exports.updateStatus = async (req, res) => {
         salePrice: p.salePrice ?? m.salePrice,
         stockUpdated: 0,
       };
-      if (change.purchaseCost === change.oldPurchaseCost && change.salePrice === change.oldSalePrice) continue;
+      // A box price only means something on a medicine with a box size.
+      const oldPack = m.packPrice ?? null;
+      const newPack = p.packPrice === undefined || !(m.packSize >= 2) ? oldPack : p.packPrice;
+      if (newPack !== oldPack) Object.assign(change, { oldPackPrice: oldPack ?? undefined, packPrice: newPack ?? undefined });
+      if (change.purchaseCost === change.oldPurchaseCost && change.salePrice === change.oldSalePrice && newPack === oldPack)
+        continue;
       m.purchaseCost = change.purchaseCost;
       m.salePrice = change.salePrice;
-      m.priceHistory.push({ changedBy: req.user.name, purchaseCost: m.purchaseCost, salePrice: m.salePrice });
+      m.packPrice = newPack;
+      m.priceHistory.push({
+        changedBy: req.user.name,
+        purchaseCost: m.purchaseCost,
+        salePrice: m.salePrice,
+        packPrice: newPack ?? undefined,
+      });
       // Stock already on the shelf takes the new cost too, when asked.
       if (updateStock && change.purchaseCost !== change.oldPurchaseCost)
         for (const b of m.batches)
@@ -523,7 +753,10 @@ exports.updateStatus = async (req, res) => {
   let msg = `${updated.requestNo} marked ${status}`;
   if (status === "ordered") msg = `${updated.requestNo} sent to ${updated.vendor.name}`;
   else if (status === "accepted") msg = `${updated.requestNo} accepted`;
-  else if (status === "dispatched") msg = `${updated.requestNo} dispatched · bill ${money(updated.bill.total)}`;
+  else if (status === "dispatched") {
+    const n = updated.bill.rejected?.length ?? 0;
+    msg = `${updated.requestNo} dispatched · bill ${money(updated.bill.total)}${n ? ` · ${n} medicine(s) rejected` : ""}`;
+  }
   else if (status === "received" && source === "staff")
     msg = `${updated.requestNo} received · payment ${updated.payment.status}${updated.priceUpdates?.length ? ` · ${updated.priceUpdates.length} price(s) updated` : ""} · ${updated.stockReceived.length} medicine(s) added to stock`;
   return ok(res, show(req, updated), msg);

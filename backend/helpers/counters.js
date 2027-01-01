@@ -22,5 +22,6 @@ async function peekSeq(name) {
 // them unique. Older invoices keep their INV-yyMMdd-0000 numbers.
 const invoiceNoOf = (seq) => `INV-${pad(seq, 4)}`;
 const returnNoOf = (seq) => `RET-${pad(seq, 4)}`;
+const billNoOf = (seq) => `BILL-${pad(seq, 4)}`;
 
-module.exports = { nextSeq, peekSeq, pad, invoiceNoOf, returnNoOf };
+module.exports = { nextSeq, peekSeq, pad, invoiceNoOf, returnNoOf, billNoOf };

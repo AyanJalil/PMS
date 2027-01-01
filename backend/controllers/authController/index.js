@@ -14,7 +14,7 @@ exports.login = async (req, res) => {
   const user = email ? await User.findOne({ email }).lean() : null;
   // Same message for unknown email and wrong password.
   const match = user ? await bcrypt.compare(password, user.password) : false;
-  if (!user || !match) throw new ApiError(401, "Invalid email or password");
+  if (!user || !match) throw new ApiError(401, "Invalid credentials");
   if (!user.isActive) throw new ApiError(403, "This account is disabled");
 
   const token = jwt.sign({ id: user._id.toString(), role: user.role }, appConfig.jwtSecret, {

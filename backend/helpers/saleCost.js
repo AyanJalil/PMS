@@ -68,7 +68,24 @@ async function withProfit(sales) {
   return Array.isArray(sales) ? out : out[0];
 }
 
-module.exports = { withProfit, marginOf };
+// A sale as a pharmacist sees it: what was sold and paid, not what the
+// medicines cost the pharmacy or the profit on them (the admin's).
+function forCashier(sale) {
+  if (Array.isArray(sale)) return sale.map(forCashier);
+  const s = typeof sale?.toObject === "function" ? sale.toObject() : sale;
+  if (!s) return s;
+  const { costTotal, returnedCost, profit, margin, costEstimated, ...rest } = s;
+  return {
+    ...rest,
+    items: (s.items ?? []).map(({ unitCost, costTotal: c, returnedCost: rc, profit: p, margin: m, batches, ...l }) => ({
+      ...l,
+      ...(batches ? { batches: batches.map(({ purchaseCost, ...b }) => b) } : {}),
+    })),
+    returns: (s.returns ?? []).map(({ cost, items, ...r }) => ({ ...r, items: (items ?? []).map(({ cost: ic, ...i }) => i) })),
+  };
+}
+
+module.exports = { withProfit, marginOf, forCashier };
 
 /**
  * One row per medicine over the given sales (already through withProfit):

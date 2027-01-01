@@ -14,7 +14,8 @@ import useStore from '../../store/store';
 import { REQUEST_STATUS } from '../../constants';
 import { getPurchaseRequest, markRequestPaid, setPurchaseRequestStatus } from '../../services/purchaseRequests';
 import { getUsers } from '../../services/users';
-import { formatDate, formatDateTime, formatMoney } from '../../utils/common';
+import { byBox, formatDate, formatDateTime, formatMoney, orderQtyText, orderUnits } from '../../utils/common';
+import { BillCells, BillHeads, BillTotals, billColumns } from '../../components/BillCompare';
 import type {
   ManagedUser,
   PurchaseRequest,
@@ -85,7 +86,6 @@ const PurchaseRequestDetails = () => {
   // A vendor order received before receiving added stock: add it now.
   const needsStock =
     !isDoctor && source === 'staff' && pr.status === 'received' && !!pr.bill && !(pr.stockReceived?.length ?? 0);
-  const billPrice = new Map((pr.bill?.items ?? []).map((l) => [l.medicineId, l]));
 
   const pay = async () => {
     setBusy(true);
@@ -106,7 +106,10 @@ const PurchaseRequestDetails = () => {
       getUsers({ role: 'vendor' }).then((res) => {
         const list = res.success ? res.data.filter((u) => u.isActive) : [];
         setVendors(list);
-        if (list.length === 1) setVendorId(list[0].id);
+        // The vendor it was made for (its medicines' default or cheapest) comes first.
+        const planned = pr.plannedVendor?.id;
+        if (planned && list.some((v) => v.id === planned)) setVendorId(planned);
+        else if (list.length === 1) setVendorId(list[0].id);
       });
   };
 
@@ -130,7 +133,7 @@ const PurchaseRequestDetails = () => {
     (g[l.company] ??= []).push(l);
     return g;
   }, {});
-  const units = pr.items.reduce((n, l) => n + l.quantity, 0);
+  const units = pr.items.reduce((n, l) => n + orderUnits(l), 0);
   // Back goes to the page this request was opened from; opened directly, to the list.
   const back = (location.state as { from?: { to: string; label: string } } | null)?.from ?? {
     to: '/purchase-requests',
@@ -199,10 +202,18 @@ const PurchaseRequestDetails = () => {
           ) : (
             <p className="mt-4 text-sm text-body">Ordered by hand by {pr.createdBy.name}</p>
           )}
-          {pr.vendor && (
+          {pr.vendor ? (
             <p className="mt-1 text-sm">
               <span className="text-body">Vendor:</span> <span className="font-medium text-black dark:text-white">{pr.vendor.name}</span>
             </p>
+          ) : (
+            pr.plannedVendor && (
+              <p className="mt-1 text-sm">
+                <span className="text-body">For vendor:</span>{' '}
+                <span className="font-medium text-black dark:text-white">{pr.plannedVendor.name}</span>{' '}
+                <span className="text-xs text-body">(default or lowest price for these medicines; you can pick another when sending)</span>
+              </p>
+            )
           )}
           {pr.note && <p className="mt-1 text-sm"><span className="text-body">Note:</span> {pr.note}</p>}
 
@@ -213,15 +224,14 @@ const PurchaseRequestDetails = () => {
                 <th className="py-2">Formula</th>
                 <th className="py-2 whitespace-nowrap pl-4 text-right">Sold</th>
                 <th className="py-2 whitespace-nowrap pl-4 text-right">To buy</th>
-                {pr.bill && <th className="py-2 whitespace-nowrap pl-4 text-right">Price</th>}
-                {pr.bill && <th className="py-2 whitespace-nowrap pl-4 text-right">Amount</th>}
+                {!isDoctor && <BillHeads orderBill={pr.orderBill} bill={pr.bill} />}
               </tr>
             </thead>
             <tbody>
               {Object.entries(groups).map(([company, lines]) => (
                 <Fragment key={company}>
                   <tr className="bg-gray-2 dark:bg-meta-4">
-                    <td colSpan={pr.bill ? 6 : 4} className="px-2 py-2 text-xs font-semibold uppercase text-black dark:text-white">
+                    <td colSpan={4 + (isDoctor ? 0 : billColumns(pr))} className="px-2 py-2 text-xs font-semibold uppercase text-black dark:text-white">
                       {company} · {lines.length} item(s)
                     </td>
                   </tr>
@@ -241,12 +251,12 @@ const PurchaseRequestDetails = () => {
                       </td>
                       <td className="py-2.5 text-body">{l.formula}</td>
                       <td className="py-2.5 whitespace-nowrap pl-4 text-right text-body">{l.soldQty || '—'}</td>
-                      <td className="py-2.5 whitespace-nowrap pl-4 text-right font-medium text-black dark:text-white">{l.quantity}</td>
-                      {pr.bill && <td className="py-2.5 whitespace-nowrap pl-4 text-right">{formatMoney(billPrice.get(l.medicineId)?.unitPrice ?? 0)}</td>}
-                      {pr.bill && (
-                        <td className="py-2.5 whitespace-nowrap pl-4 text-right font-medium text-black dark:text-white">
-                          {formatMoney(billPrice.get(l.medicineId)?.amount ?? 0)}
-                        </td>
+                      <td className="py-2.5 whitespace-nowrap pl-4 text-right font-medium text-black dark:text-white">
+                        {orderQtyText(l)}
+                        {byBox(l) && <span className="block text-xs font-normal text-body">of {l.packSize} · {orderUnits(l)} units</span>}
+                      </td>
+                      {!isDoctor && (
+                        <BillCells medicineId={l.medicineId} byBox={byBox(l)} orderBill={pr.orderBill} bill={pr.bill} />
                       )}
                     </tr>
                   ))}
@@ -257,14 +267,13 @@ const PurchaseRequestDetails = () => {
           <p className="mt-4 text-right text-sm text-body">
             {pr.items.length} medicine(s) · <span className="font-semibold text-black dark:text-white">{units} units</span>
           </p>
-          {pr.bill && (
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-stroke pt-3 text-sm dark:border-strokedark">
-              <span className="text-body">
-                Bill from {pr.vendor?.name ?? 'vendor'} · {formatDateTime(pr.bill.at)}
-                {pr.payment?.status === 'paid' && pr.payment.paidAt ? ` · paid ${formatDateTime(pr.payment.paidAt)}` : ''}
-              </span>
-              <span className="text-lg font-bold text-black dark:text-white">Total {formatMoney(pr.bill.total)}</span>
-            </div>
+          {!isDoctor && (
+            <BillTotals
+              orderBill={pr.orderBill}
+              bill={pr.bill}
+              vendorName={pr.vendor?.name}
+              paidAt={pr.payment?.status === 'paid' ? pr.payment.paidAt : null}
+            />
           )}
         </div>
 
@@ -293,6 +302,7 @@ const PurchaseRequestDetails = () => {
                     {p.added && (
                       <span className="block text-xs text-body">
                         Added to the inventory · cost {formatMoney(p.purchaseCost)}, sale {formatMoney(p.salePrice)}
+                        {p.packPrice != null ? `, box ${formatMoney(p.packPrice)}` : ''}
                       </span>
                     )}
                     {!p.added && p.purchaseCost !== p.oldPurchaseCost && (
@@ -304,6 +314,12 @@ const PurchaseRequestDetails = () => {
                     {!p.added && p.salePrice !== p.oldSalePrice && (
                       <span className="block text-xs text-body">
                         Sale {formatMoney(p.oldSalePrice)} → {formatMoney(p.salePrice)}
+                      </span>
+                    )}
+                    {!p.added && (p.packPrice != null || p.oldPackPrice != null) && (
+                      <span className="block text-xs text-body">
+                        Box {p.oldPackPrice != null ? formatMoney(p.oldPackPrice) : 'units × price'} →{' '}
+                        {p.packPrice != null ? formatMoney(p.packPrice) : 'units × price'}
                       </span>
                     )}
                   </li>
@@ -324,7 +340,7 @@ const PurchaseRequestDetails = () => {
                   <li key={x.medicineId}>
                     <span className="font-medium text-black dark:text-white">{x.medicineName}</span>
                     <span className="block text-xs text-body">
-                      {x.quantity} units · batch {x.batchNo} · expires {formatDate(x.expiryDate)}
+                      {x.boxes ? `${x.boxes} box (${x.quantity} units)` : `${x.quantity} units`} · batch {x.batchNo} · expires {formatDate(x.expiryDate)}
                     </span>
                   </li>
                 ))}
@@ -385,7 +401,10 @@ const PurchaseRequestDetails = () => {
               <label key={v.id} className={`flex cursor-pointer items-center gap-3 rounded-lg border p-3 ${vendorId === v.id ? 'border-primary bg-primary-light/40' : 'border-stroke dark:border-strokedark'}`}>
                 <input type="radio" name="vendor" className="accent-primary" checked={vendorId === v.id} onChange={() => setVendorId(v.id)} />
                 <span>
-                  <span className="block font-medium text-black dark:text-white">{v.name}</span>
+                  <span className="block font-medium text-black dark:text-white">
+                    {v.name}
+                    {v.id === pr.plannedVendor?.id && <span className="badge ml-2 bg-primary/15 text-primary-dark">Suggested</span>}
+                  </span>
                   <span className="block text-xs text-body">{v.email}</span>
                 </span>
               </label>

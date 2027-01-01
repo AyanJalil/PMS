@@ -10,7 +10,7 @@ import MedicineDialog from './MedicineDialog';
 import ReceiveStockDialog from './ReceiveStockDialog';
 import useDebounce from '../../hooks/useDebounce';
 import { getMedicines, MedicineFilter, MedicineSearchField } from '../../services/medicines';
-import { daysUntil, formatDate, formatMoney } from '../../utils/common';
+import { daysUntil, formatDate, formatMoney, hasBox, packText } from '../../utils/common';
 import { NEAR_EXPIRY_DAYS } from '../../constants';
 import type { Medicine } from '../../types';
 
@@ -65,7 +65,22 @@ const Medicines = () => {
     { name: 'Company', sortable: true, selector: (m) => m.company },
     { name: 'Formula', grow: 2, selector: (m) => m.formula, wrap: true },
     { name: 'Cost', right: true, sortable: true, selector: (m) => m.purchaseCost, format: (m) => formatMoney(m.purchaseCost) },
-    { name: 'Sale price', right: true, sortable: true, selector: (m) => m.salePrice, format: (m) => formatMoney(m.salePrice) },
+    {
+      name: 'Sale price',
+      right: true,
+      sortable: true,
+      selector: (m) => m.salePrice,
+      cell: (m) => (
+        <div className="py-2 text-right">
+          <p>{formatMoney(m.salePrice)}</p>
+          {hasBox(m) && m.boxPrice != null && (
+            <p className="text-xs text-body">
+              Box of {m.packSize}: {formatMoney(m.boxPrice)}
+            </p>
+          )}
+        </div>
+      ),
+    },
     {
       name: 'Available',
       sortable: true,
@@ -73,6 +88,9 @@ const Medicines = () => {
       cell: (m) => (
         <div className="flex flex-col gap-1 py-2">
           <StockBadge availableQty={m.availableQty} isLowStock={m.isLowStock} />
+          {hasBox(m) && m.availableQty >= m.packSize! && (
+            <span className="text-xs text-body">{packText(m.availableQty, m.packSize)}</span>
+          )}
           {m.expiredQty > 0 && <span className="text-xs text-danger">{m.expiredQty} expired</span>}
         </div>
       ),

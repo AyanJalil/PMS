@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import type { DrawerSession, ReceiptSettings, User } from '../types';
+import usePosQueue from './posQueue';
 
 interface AuthState {
   isAuthenticated: boolean;
@@ -31,7 +32,11 @@ const useStore = create<AuthState>()(
       setShift: (shift) => set({ shift }),
       receipt: undefined,
       setReceipt: (receipt) => set({ receipt }),
-      logout: () => set({ isAuthenticated: false, userDetails: null, token: null, shift: undefined }),
+      logout: () => {
+        // Bills on hold at the cash counter end with the session.
+        usePosQueue.getState().reset();
+        set({ isAuthenticated: false, userDetails: null, token: null, shift: undefined });
+      },
     }),
     {
       // services/config.ts fetchToken() reads the token from this key.

@@ -28,7 +28,12 @@ import {
   uid,
 } from './db';
 import { DOSAGE_FORMS, NEAR_EXPIRY_DAYS, PAYMENT_METHODS, RECEIPT_DEFAULTS, methodOf } from '../../constants';
+import { DEFAULT_BILL_LAYOUT, normalizeLayout } from '../../utils/billLayout';
 import type {
+  Bill,
+  DashboardRejected,
+  RejectedLine,
+  Counter,
   PurchaseRequest,
   ExpiryAlert,
   Medicine,
@@ -85,6 +90,43 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 
 const pad = (n: number, len = 4) => String(n).padStart(len, '0');
 
+// Boxes: stock is counted in units; a medicine with a box size (2+) can also be
+// sold, ordered and received by the box. Per-unit costs from a box price keep 4 decimals.
+const round4 = (n: number) => Math.round(n * 10000) / 10000;
+const hasPack = (m?: { packSize?: number | null } | null) => (m?.packSize ?? 0) >= 2;
+const boxPriceOf = (m: { packSize?: number | null; packPrice?: number | null; salePrice: number }) =>
+  hasPack(m) ? (m.packPrice ?? round2(m.packSize! * m.salePrice)) : null;
+const blankV = (v: unknown) => v === undefined || v === null || v === '';
+const readPack = (body: any) => {
+  const size = blankV(body.packSize) ? 0 : Number(body.packSize);
+  if (!Number.isInteger(size) || size < 0 || size === 1 || size > 10000)
+    throw new ApiError(422, 'Units per box must be a whole number from 2 to 10000 (leave it empty if not sold by the box)');
+  if (size === 0) return { packSize: 0, packPrice: null as number | null };
+  if (blankV(body.packPrice)) return { packSize: size, packPrice: null as number | null };
+  const price = Number(body.packPrice);
+  if (!Number.isFinite(price) || price <= 0)
+    throw new ApiError(422, 'Box sale price must be more than 0 (leave it empty to use units per box x unit price)');
+  return { packSize: size, packPrice: round2(price) as number | null };
+};
+const unitSize = (unit: unknown, m: { packSize?: number | null }, label: string) => {
+  const u = blankV(unit) ? 'unit' : String(unit);
+  if (u === 'unit') return 1;
+  if (u !== 'box') throw new ApiError(422, `${label}: unit must be box or unit`);
+  if (!hasPack(m)) throw new ApiError(422, `${label} has no box size: set units per box on the medicine first`);
+  return m.packSize!;
+};
+const packTextOf = (units: number, size: number) => {
+  const b = Math.floor(units / size);
+  const r = units % size;
+  return [b ? `${b} box` : '', r ? `${r}` : ''].filter(Boolean).join(' + ') || '0';
+};
+const wholeOrZero = (v: unknown, label: string) => {
+  if (blankV(v)) return 0;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0) throw new ApiError(422, `${label} must be a whole number`);
+  return n;
+};
+
 const withStock = (m: MedicineRecord): Medicine => {
   const t = today();
   let availableQty = 0;
@@ -108,6 +150,9 @@ const withStock = (m: MedicineRecord): Medicine => {
     nearExpiryQty,
     nearestExpiry,
     isLowStock: availableQty <= m.minStock,
+    packSize: m.packSize ?? 0,
+    packPrice: m.packPrice ?? null,
+    boxPrice: boxPriceOf(m),
   };
 };
 
@@ -295,25 +340,44 @@ const createReturn = (db: DB, saleId: string, body: any, by: Actor) => {
   if (!sale) throw new ApiError(404, 'Invoice not found');
   if (!Array.isArray(body.items) || body.items.length === 0)
     throw new ApiError(422, 'Choose at least one medicine to return');
-  const wanted = new Map<string, number>();
+  // quantity: loose units; boxes: whole boxes, on a line sold by the box.
+  const asked = new Map<string, { loose: number; boxes: number }>();
   for (const it of body.items) {
-    const qty = positiveInt(it?.quantity, 'Return quantity');
-    wanted.set(it.medicineId, (wanted.get(it.medicineId) ?? 0) + qty);
+    const loose = wholeOrZero(it?.quantity, 'Return quantity');
+    const boxes = wholeOrZero(it?.boxes, 'Boxes returned');
+    if (loose + boxes === 0) throw new ApiError(422, 'Return quantity must be a whole number greater than 0');
+    const p = asked.get(it.medicineId) ?? { loose: 0, boxes: 0 };
+    asked.set(it.medicineId, { loose: p.loose + loose, boxes: p.boxes + boxes });
   }
   const left = (l: SaleLine) => l.quantity - (l.returnedQty ?? 0);
-  for (const [id, qty] of wanted) {
+  const boxesLeft = (l: SaleLine) => (l.boxes ?? 0) - (l.returnedBoxes ?? 0);
+  const looseLeft = (l: SaleLine) => left(l) - boxesLeft(l) * (l.packSize ?? 0);
+  const wanted = new Map<string, { qty: number; boxes: number; loose: number }>();
+  for (const [id, a] of asked) {
     const l = sale.items.find((x) => x.medicineId === id);
     if (!l) throw new ApiError(422, 'That medicine is not on this invoice');
     if (left(l) === 0) throw new ApiError(409, `${l.medicineName} was already returned in full`);
+    if (a.boxes > boxesLeft(l))
+      throw new ApiError(
+        409,
+        boxesLeft(l) === 0
+          ? `${l.medicineName} was not sold by the box, or its boxes were already returned`
+          : `Only ${boxesLeft(l)} box(es) of ${l.medicineName} can be returned`,
+      );
+    const qty = a.boxes * (l.packSize ?? 0) + a.loose;
+    if (l.boxes && a.loose > looseLeft(l))
+      throw new ApiError(409, `Only ${looseLeft(l)} loose unit(s) of ${l.medicineName} can be returned; the rest was sold as whole boxes`);
     if (qty > left(l)) throw new ApiError(409, `Only ${left(l)} unit(s) of ${l.medicineName} can be returned`);
+    wanted.set(id, { qty, boxes: a.boxes, loose: a.loose });
   }
   const at = new Date().toISOString();
   db.counters.return = (db.counters.return ?? 0) + 1;
   const returnNo = `RET-${pad(db.counters.return)}`;
   const items: SaleReturn['items'] = [];
   for (const l of sale.items) {
-    const qty = wanted.get(l.medicineId);
-    if (!qty) continue;
+    const want = wanted.get(l.medicineId);
+    if (!want) continue;
+    const qty = want.qty;
     const m = findMedicine(db, l.medicineId);
     const parts: { batchNo: string; expiryDate: string; quantity: number; purchaseCost?: number }[] = [];
     let rest = qty;
@@ -337,18 +401,26 @@ const createReturn = (db: DB, saleId: string, body: any, by: Actor) => {
     }
     m.updatedAt = at;
     const cost = round2(parts.reduce((s, p) => s + p.quantity * (p.purchaseCost ?? l.unitCost ?? m.purchaseCost), 0));
-    const amount = qty === left(l) ? round2(l.lineTotal - (l.returnedTotal ?? 0)) : round2(qty * l.unitPrice);
+    // Less the line's share of a bill discount.
+    const leftTotal = round2(l.lineTotal - (l.returnedTotal ?? 0));
+    const share = l.grossTotal ? l.lineTotal / l.grossTotal : 1;
+    const amount =
+      qty === left(l)
+        ? leftTotal
+        : Math.min(leftTotal, round2((want.boxes * (l.boxPrice ?? 0) + want.loose * l.unitPrice) * share));
     items.push({
       medicineId: l.medicineId,
       medicineName: l.medicineName,
       strength: l.strength,
       quantity: qty,
+      ...(want.boxes ? { boxes: want.boxes } : {}),
       unitPrice: l.unitPrice,
       amount,
       cost,
       batches: parts.map(({ batchNo, expiryDate, quantity }) => ({ batchNo, expiryDate, quantity })),
     });
     l.returnedQty = (l.returnedQty ?? 0) + qty;
+    if (l.boxes) l.returnedBoxes = (l.returnedBoxes ?? 0) + want.boxes;
     l.returnedTotal = round2((l.returnedTotal ?? 0) + amount);
     l.returnedCost = round2((l.returnedCost ?? 0) + cost);
   }
@@ -360,24 +432,60 @@ const createReturn = (db: DB, saleId: string, body: any, by: Actor) => {
   return sale;
 };
 
+// A bill discount, as on the server: % or Rs, at most maxDiscountPercent of
+// the bill, spread over the lines by their totals (cents to the largest line).
+const given = (v: unknown) => v !== undefined && v !== null && v !== '';
+const readDiscount = (db: DB, body: { discount?: unknown; discountPercent?: unknown }, subTotal: number) => {
+  if (!given(body.discount) && !given(body.discountPercent)) return { amount: 0 } as { amount: number; percent?: number };
+  const maxPercent = db.receipt?.maxDiscountPercent ?? RECEIPT_DEFAULTS.maxDiscountPercent;
+  if (given(body.discountPercent)) {
+    const pct = Number(body.discountPercent);
+    if (!Number.isFinite(pct) || pct < 0) throw new ApiError(422, 'Discount must be 0 or more');
+    if (pct > maxPercent) throw new ApiError(422, `Discount can be at most ${maxPercent}% of the bill`);
+    return { amount: round2((subTotal * pct) / 100), percent: round2(pct) };
+  }
+  const amount = Number(body.discount);
+  if (!Number.isFinite(amount) || amount < 0) throw new ApiError(422, 'Discount must be 0 or more');
+  const max = round2((subTotal * maxPercent) / 100);
+  if (round2(amount) > max)
+    throw new ApiError(422, `Discount can be at most ${maxPercent}% of the bill (Rs ${max.toFixed(2)})`);
+  return { amount: round2(amount) } as { amount: number; percent?: number };
+};
+const spreadDiscount = (lines: SaleLine[], amount: number): SaleLine[] => {
+  if (!(amount > 0)) return lines;
+  const subTotal = lines.reduce((s, l) => s + l.lineTotal, 0);
+  let largest = 0;
+  lines.forEach((l, i) => {
+    if (l.lineTotal > lines[largest].lineTotal) largest = i;
+  });
+  const shares = lines.map((l) => round2((amount * l.lineTotal) / subTotal));
+  shares[largest] = round2(shares[largest] + amount - shares.reduce((s, x) => s + x, 0));
+  return lines.map((l, i) => ({ ...l, grossTotal: l.lineTotal, discount: shares[i], lineTotal: round2(l.lineTotal - shares[i]) }));
+};
+
 const createSale = (
   db: DB,
   input: {
     patientId?: string | null;
     doctorId?: string | null;
-    items: { medicineId: string; quantity: number }[];
+    items: { medicineId: string; quantity: number; boxes?: number }[];
     by: { id: string; name: string };
     at?: string;
+    discount?: unknown;
+    discountPercent?: unknown;
   },
 ): Sale => {
   if (!Array.isArray(input.items) || input.items.length === 0)
     throw new ApiError(422, 'Add at least one medicine');
 
-  // Merge duplicate lines of the same medicine.
-  const merged = new Map<string, number>();
+  // Merge duplicate lines of the same medicine: loose units and whole boxes.
+  const merged = new Map<string, { loose: number; boxes: number }>();
   for (const it of input.items) {
-    const qty = positiveInt(it.quantity, 'Quantity');
-    merged.set(it.medicineId, (merged.get(it.medicineId) ?? 0) + qty);
+    const loose = wholeOrZero(it.quantity, 'Quantity');
+    const boxes = wholeOrZero(it.boxes, 'Boxes');
+    if (loose + boxes === 0) throw new ApiError(422, 'Quantity must be a whole number greater than 0');
+    const p = merged.get(it.medicineId) ?? { loose: 0, boxes: 0 };
+    merged.set(it.medicineId, { loose: p.loose + loose, boxes: p.boxes + boxes });
   }
 
   const patient = input.patientId ? findPatient(db, input.patientId) : null;
@@ -390,16 +498,28 @@ const createSale = (
   }
 
   // Validate everything first.
-  for (const [medicineId, qty] of merged) {
+  const unitsOf = new Map<string, number>();
+  for (const [medicineId, want] of merged) {
     const m = withStock(findMedicine(db, medicineId));
+    if (want.boxes && !hasPack(m)) throw new ApiError(422, `${m.name} is not sold by the box`);
+    const qty = want.boxes * (m.packSize ?? 0) + want.loose;
+    unitsOf.set(medicineId, qty);
     if (qty > m.availableQty)
       throw new ApiError(
         409,
         m.availableQty === 0
           ? `${m.name} is out of stock`
-          : `Only ${m.availableQty} unit(s) of ${m.name} available, ${qty} requested`,
+          : `Only ${m.availableQty} unit(s) of ${m.name} available${hasPack(m) ? ` (${packTextOf(m.availableQty, m.packSize!)})` : ''}, ${qty} requested`,
       );
   }
+
+  // The discount is checked before any stock changes.
+  let gross = 0;
+  for (const [medicineId, want] of merged) {
+    const m = findMedicine(db, medicineId);
+    gross += m.salePrice * want.loose + (want.boxes ? want.boxes * boxPriceOf(m)! : 0);
+  }
+  const off = readDiscount(db, input, round2(gross));
 
   const at = input.at ?? new Date().toISOString();
   db.counters.invoice += 1;
@@ -407,8 +527,9 @@ const createSale = (
   const saleId = uid('s');
 
   const items: SaleLine[] = [];
-  for (const [medicineId, qty] of merged) {
+  for (const [medicineId, want] of merged) {
     const m = findMedicine(db, medicineId);
+    const qty = unitsOf.get(medicineId)!;
     let remaining = qty;
     const used: SaleLine['batches'] = [];
     const sellable = m.batches
@@ -442,20 +563,26 @@ const createSale = (
       dosageForm: m.dosageForm,
       quantity: qty,
       unitPrice: m.salePrice,
-      lineTotal: round2(m.salePrice * qty),
+      ...(want.boxes ? { boxes: want.boxes, packSize: m.packSize, boxPrice: boxPriceOf(m)! } : {}),
+      lineTotal: round2(m.salePrice * want.loose + (want.boxes ? want.boxes * boxPriceOf(m)! : 0)),
       unitCost: round2(costOf(used) / qty),
       costTotal: round2(costOf(used)),
       batches: used,
     });
   }
 
+  const subTotal = round2(items.reduce((s, l) => s + l.lineTotal, 0));
+  const lines = spreadDiscount(items, off.amount);
   const sale: Sale = {
     id: saleId,
     invoiceNo,
     createdAt: at,
     patient: patient ? patientRef(patient) : null,
-    items,
-    grandTotal: round2(items.reduce((s, l) => s + l.lineTotal, 0)),
+    items: lines,
+    ...(off.amount > 0
+      ? { subTotal, discount: off.amount, ...(off.percent != null ? { discountPercent: off.percent } : {}) }
+      : {}),
+    grandTotal: round2(lines.reduce((s, l) => s + l.lineTotal, 0)),
     costTotal: round2(items.reduce((s, l) => s + (l.costTotal ?? 0), 0)),
     soldBy: input.by,
     type: 'counter',
@@ -519,12 +646,35 @@ const getDB = (): DB => {
     status: 'ordered',
     source: 'staff',
     vendor: { id: 'u_vendor', name: 'Medi Supplies Co.' },
+    // The old bill sent with it: each line at the medicine's purchase cost.
+    orderBill: {
+      items: poItems.map((l) => {
+        const unitPrice = db.medicines.find((m) => m.id === l.medicineId)!.purchaseCost;
+        return { medicineId: l.medicineId, medicineName: l.medicineName, quantity: l.quantity, unitPrice, amount: round2(unitPrice * l.quantity) };
+      }),
+      total: round2(poItems.reduce((n, l) => n + db.medicines.find((m) => m.id === l.medicineId)!.purchaseCost * l.quantity, 0)),
+      at: atTime(1, 10),
+      by,
+    },
     createdBy: by,
     history: [
       { status: 'pending', at: atTime(2, 17), by },
       { status: 'ordered', at: atTime(1, 10), by },
     ],
   });
+  // Vendor price lists (per unit), the same as the API's seed: both vendors
+  // sell GSK and Abbott; Zenith is cheaper on some; Medi is Brufen's default.
+  const VP: [vendor: number, med: number, price: number, isDefault?: boolean][] = [
+    [0, 0, 1.6], [1, 0, 1.5], [0, 3, 38], [1, 3, 36.5], [0, 2, 4.1, true], [1, 2, 3.9],
+    [0, 15, 7.5], [1, 15, 7.8], [0, 6, 11], [0, 8, 14], [1, 12, 4.8], [1, 14, 1.1],
+  ];
+  db.vendorPrices = VP.map(([v, i, price, isDefault]) => ({
+    vendorId: v ? 'u_vendor2' : 'u_vendor',
+    medicineId: `m_${i + 1}`,
+    price,
+    isDefault: !!isDefault,
+    source: 'admin' as const,
+  }));
   db.processed = {};
   saveDB(db);
   return db;
@@ -576,7 +726,7 @@ route('post', 'auth/login', 'public', ({ db, body }) => {
   const email = String(body.email ?? '').trim().toLowerCase();
   const user = db.users.find((u) => u.email.toLowerCase() === email);
   if (!user || user.password !== body.password)
-    throw new ApiError(401, 'Invalid email or password');
+    throw new ApiError(401, 'Invalid credentials');
   if (!user.isActive) throw new ApiError(403, 'This account is disabled');
   user.lastLoginAt = new Date().toISOString();
   return {
@@ -626,9 +776,46 @@ route('get', 'users', ADMIN_ONLY, ({ db, query }) => {
     .map(userView);
 });
 
+route('get', 'users/vendors', ADMIN_ONLY, ({ db, query }) => {
+  const search = query.get('search') ?? '';
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  return db.users
+    .filter((u) => u.role === 'vendor' && matches(search, u.name, u.email))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((u) => {
+      const prs = db.purchaseRequests.filter((p) => p.vendor?.id === u.id && p.status !== 'cancelled');
+      const got = prs.filter((p) => p.status === 'received');
+      return {
+        ...userView(u),
+        companies: u.companies ?? [],
+        orders: prs.length,
+        open: prs.filter((p) => ['ordered', 'accepted', 'dispatched'].includes(p.status)).length,
+        received: got.length,
+        billed: round2(got.reduce((t, p) => t + (p.bill?.total ?? 0), 0)),
+        unpaid: round2(got.filter((p) => p.payment?.status !== 'paid').reduce((t, p) => t + (p.bill?.total ?? 0), 0)),
+        lastOrderAt: prs.reduce<string | null>((m, p) => (!m || p.createdAt > m ? p.createdAt : m), null),
+      };
+    });
+});
+
+// A vendor's company list: trimmed, no blanks or duplicates (case ignored), sorted.
+function readCompanies(list: unknown): string[] {
+  if (!Array.isArray(list)) throw new ApiError(422, 'Companies must be a list');
+  const seen = new Map<string, string>();
+  for (const c of list) {
+    const name = String(c ?? '').trim();
+    if (!name) continue;
+    if (name.length > 80) throw new ApiError(422, `Company name "${name.slice(0, 20)}…" is too long`);
+    if (!seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), name);
+  }
+  if (seen.size > 100) throw new ApiError(422, 'At most 100 companies');
+  return [...seen.values()].sort((a, b) => a.localeCompare(b));
+}
+
 route('post', 'users', ADMIN_ONLY, ({ db, body, user }) => {
   const fields = readUser(db, body);
   if (body.role === undefined) throw new ApiError(422, 'Role is required');
+  const companies = body.role === 'vendor' && body.companies !== undefined ? readCompanies(body.companies) : undefined;
   const now = new Date().toISOString();
   const u = {
     id: uid('u'),
@@ -638,6 +825,7 @@ route('post', 'users', ADMIN_ONLY, ({ db, body, user }) => {
     isActive: true,
     lastLoginAt: null,
     createdBy: user.name,
+    ...(companies ? { companies } : {}),
     createdAt: now,
     updatedAt: now,
   };
@@ -647,12 +835,13 @@ route('post', 'users', ADMIN_ONLY, ({ db, body, user }) => {
 
 route('put', 'users/:id', ADMIN_ONLY, ({ db, body, params, user }) => {
   const u = findUser(db, params.id);
-  const fields = readUser(db, body, u.id);
-  const role: UserRole = body.role ?? u.role;
+  // The email (the sign-in) and the role cannot be changed; sending them back is fine.
+  const { name } = readUser(db, { ...body, email: body.email ?? u.email }, u.id);
+  if (body.email !== undefined && String(body.email).trim().toLowerCase() !== u.email) throw new ApiError(422, 'The email cannot be changed');
+  if (body.role !== undefined && body.role !== u.role) throw new ApiError(422, 'The role cannot be changed');
   const isActive = body.isActive === undefined ? u.isActive : body.isActive === true;
-  if (u.id === user.id && role !== u.role) throw new ApiError(422, 'You cannot change your own role');
   if (u.id === user.id && !isActive) throw new ApiError(422, 'You cannot disable your own account');
-  Object.assign(u, fields, { role, isActive, updatedAt: new Date().toISOString() });
+  Object.assign(u, { name, isActive, updatedAt: new Date().toISOString() });
   return userView(u);
 });
 
@@ -660,6 +849,127 @@ route('put', 'users/:id/password', ADMIN_ONLY, ({ db, body, params }) => {
   const u = findUser(db, params.id);
   u.password = readPassword(body.password);
   u.updatedAt = new Date().toISOString();
+  return {};
+});
+
+// --- Vendors: companies, price lists, defaults (admin) ----------------------
+
+const norm = (s: unknown) => String(s ?? '').trim().toLowerCase();
+const activeVendors = (db: DB) =>
+  db.users.filter((u) => u.role === 'vendor' && u.isActive).sort((a, b) => a.name.localeCompare(b.name));
+// Who can supply a medicine and who is picked: default, else lowest price,
+// else who supplies the company, else the only vendor (see helpers/vendorChoice.js).
+const vendorChoice = (db: DB, med: { id?: string; company: string }, vendors = activeVendors(db)) => {
+  const options = vendors
+    .map((v) => {
+      const row = med.id ? (db.vendorPrices ?? []).find((r) => r.vendorId === v.id && r.medicineId === med.id) : undefined;
+      const suppliesCompany = (v.companies ?? []).some((c) => norm(c) === norm(med.company));
+      if (!row && !suppliesCompany) return null;
+      return { vendorId: v.id, name: v.name, price: row?.price ?? null, isDefault: !!row?.isDefault, suppliesCompany };
+    })
+    .filter((o): o is NonNullable<typeof o> => !!o)
+    .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || (a.price ?? Infinity) - (b.price ?? Infinity) || a.name.localeCompare(b.name));
+  const best = options[0];
+  const chosen = best?.isDefault
+    ? { vendorId: best.vendorId, reason: 'default' as const }
+    : best && best.price != null
+      ? { vendorId: best.vendorId, reason: 'lowest' as const }
+      : best
+        ? { vendorId: best.vendorId, reason: 'company' as const }
+        : vendors.length === 1
+          ? { vendorId: vendors[0].id, reason: 'only' as const }
+          : { vendorId: null, reason: null };
+  return { options, chosen };
+};
+const vendorRow = (db: DB, vendorId: string, medicineId: string) => {
+  db.vendorPrices ??= [];
+  let r = db.vendorPrices.find((x) => x.vendorId === vendorId && x.medicineId === medicineId);
+  if (!r) {
+    r = { vendorId, medicineId, price: null, isDefault: false, source: 'admin' };
+    db.vendorPrices.push(r);
+  }
+  return r;
+};
+const dropEmptyRows = (db: DB) => {
+  db.vendorPrices = (db.vendorPrices ?? []).filter((r) => r.price != null || r.isDefault);
+};
+const learnPrice = (db: DB, vendorId: string, medicineId: string, price: number, _by: Actor) => {
+  Object.assign(vendorRow(db, vendorId, medicineId), { price, source: 'bill' });
+};
+const findVendorAccount = (db: DB, id: string) => {
+  const v = db.users.find((u) => u.id === id && u.role === 'vendor');
+  if (!v) throw new ApiError(404, 'Vendor not found');
+  return v;
+};
+
+route('get', 'vendors/medicines', ADMIN_ONLY, ({ db, query }) => {
+  const company = query.get('company') ?? '';
+  const formula = query.get('formula') ?? '';
+  const search = query.get('search') ?? '';
+  const vendorId = query.get('vendorId') ?? '';
+  const vendors = activeVendors(db);
+  return db.medicines
+    .filter((m) => (!company || m.company === company) && (!formula || m.formula === formula) && matches(search, m.name, m.brandName, m.company, m.formula))
+    .sort((a, b) => a.company.localeCompare(b.company) || a.name.localeCompare(b.name))
+    .map((m) => {
+      const c = vendorChoice(db, m, vendors);
+      const priced = c.options.filter((o) => o.price != null).map((o) => o.price!);
+      return {
+        medicine: { id: m.id, name: m.name, strength: m.strength, company: m.company, formula: m.formula, dosageForm: m.dosageForm, packSize: m.packSize ?? 0, purchaseCost: m.purchaseCost },
+        ...c,
+        lowest: priced.length ? Math.min(...priced) : null,
+      };
+    })
+    .filter((r) => !vendorId || r.options.some((o) => o.vendorId === vendorId));
+});
+
+route('get', 'vendors/options', ADMIN_ONLY, ({ db, query }) => {
+  const ids = (query.get('medicineIds') ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const companies = (query.get('companies') ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const vendors = activeVendors(db);
+  return {
+    vendors: vendors.map((v) => ({ id: v.id, name: v.name, companies: v.companies ?? [] })),
+    medicines: Object.fromEntries(ids.map((id) => findMedicine(db, id)).map((m) => [m.id, vendorChoice(db, m, vendors)])),
+    companies: Object.fromEntries(companies.map((c) => [c, vendorChoice(db, { company: c }, vendors)])),
+  };
+});
+
+route('put', 'vendors/:id/companies', ADMIN_ONLY, ({ db, params, body }) => {
+  const v = findVendorAccount(db, params.id);
+  v.companies = readCompanies(body.companies);
+  return { id: v.id, companies: v.companies };
+});
+
+route('put', 'vendors/:id/prices', ADMIN_ONLY, ({ db, params, body }) => {
+  const v = findVendorAccount(db, params.id);
+  const input: any[] = Array.isArray(body.prices) ? body.prices : [];
+  if (input.length === 0) throw new ApiError(422, 'Enter at least one price');
+  const seen = new Set<string>();
+  const rows = input.map((p) => {
+    const m = findMedicine(db, p?.medicineId);
+    if (seen.has(m.id)) throw new ApiError(422, 'The same medicine is listed twice');
+    seen.add(m.id);
+    let price: number | null = null;
+    if (p.price !== null && p.price !== undefined && p.price !== '') {
+      price = Number(p.price);
+      if (!Number.isFinite(price) || price <= 0) throw new ApiError(422, `Price of ${m.name} must be more than 0`);
+      price = round4(price);
+    }
+    return { m, price };
+  });
+  for (const { m, price } of rows) Object.assign(vendorRow(db, v.id, m.id), { price, source: 'admin' });
+  dropEmptyRows(db);
+  return {};
+});
+
+route('put', 'vendors/:id/default', ADMIN_ONLY, ({ db, params, body }) => {
+  const v = findVendorAccount(db, params.id);
+  if (!v.isActive) throw new ApiError(422, `${v.name}'s account is disabled`);
+  const m = findMedicine(db, body.medicineId);
+  const on = body.isDefault === true;
+  if (on) for (const r of db.vendorPrices ?? []) if (r.medicineId === m.id) r.isDefault = false;
+  vendorRow(db, v.id, m.id).isDefault = on;
+  dropEmptyRows(db);
   return {};
 });
 
@@ -717,6 +1027,7 @@ const readMedicineBody = (body: any) => ({
   purchaseCost: nonNegative(body.purchaseCost, 'Purchase cost'),
   salePrice: nonNegative(body.salePrice, 'Sale price'),
   minStock: Math.floor(nonNegative(body.minStock, 'Minimum stock')),
+  ...readPack(body),
 });
 
 route('post', 'medicines', ADMIN, ({ db, body, user }) => {
@@ -736,7 +1047,13 @@ route('post', 'medicines', ADMIN, ({ db, body, user }) => {
     ...fields,
     batches: [],
     priceHistory: [
-      { changedAt: at, changedBy: user.name, purchaseCost: fields.purchaseCost, salePrice: fields.salePrice },
+      {
+        changedAt: at,
+        changedBy: user.name,
+        purchaseCost: fields.purchaseCost,
+        salePrice: fields.salePrice,
+        ...(fields.packPrice != null ? { packPrice: fields.packPrice } : {}),
+      },
     ],
     createdAt: at,
     updatedAt: at,
@@ -749,7 +1066,7 @@ route('post', 'medicines', ADMIN, ({ db, body, user }) => {
       {
         batchNo: required(ob.batchNo, 'Batch number'),
         expiryDate: validDate(ob.expiryDate, 'Expiry date'),
-        quantity: positiveInt(ob.quantity, 'Opening quantity'),
+        quantity: positiveInt(ob.quantity, 'Opening quantity') * unitSize(ob.unit, fields, 'Opening stock'),
         purchaseCost: fields.purchaseCost,
       },
       user,
@@ -764,7 +1081,7 @@ route('put', 'medicines/:id', ADMIN, ({ db, params, body, user }) => {
   const m = findMedicine(db, params.id);
   const fields = readMedicineBody(body);
   const priceChanged =
-    fields.purchaseCost !== m.purchaseCost || fields.salePrice !== m.salePrice;
+    fields.purchaseCost !== m.purchaseCost || fields.salePrice !== m.salePrice || fields.packPrice !== (m.packPrice ?? null);
   Object.assign(m, fields, { updatedAt: new Date().toISOString() });
   // Past sales keep their own unitPrice, so this only affects new sales.
   if (priceChanged)
@@ -773,6 +1090,7 @@ route('put', 'medicines/:id', ADMIN, ({ db, params, body, user }) => {
       changedBy: user.name,
       purchaseCost: fields.purchaseCost,
       salePrice: fields.salePrice,
+      ...(fields.packPrice != null ? { packPrice: fields.packPrice } : {}),
     });
   return withStock(m);
 });
@@ -782,19 +1100,23 @@ route('post', 'medicines/:id/receive', ADMIN, ({ db, params, body, user }) => {
   const expiryDate = validDate(body.expiryDate, 'Expiry date');
   if (isExpired(expiryDate))
     throw new ApiError(422, 'This batch is already expired and cannot be received');
+  // unit "box": quantity in boxes, purchaseCost per box.
+  const size = unitSize(body.unit, m, m.name);
+  const qty = positiveInt(body.quantity, 'Quantity');
   const cost =
     body.purchaseCost === undefined || body.purchaseCost === ''
       ? m.purchaseCost
-      : nonNegative(body.purchaseCost, 'Purchase cost');
+      : round4(nonNegative(body.purchaseCost, 'Purchase cost') / size);
+  const note = (body.note ?? '').trim();
   receiveStock(
     db,
     m,
     {
       batchNo: required(body.batchNo, 'Batch number'),
       expiryDate,
-      quantity: positiveInt(body.quantity, 'Quantity'),
+      quantity: qty * size,
       purchaseCost: cost,
-      note: (body.note ?? '').trim(),
+      note: size > 1 ? [`${qty} box of ${size}`, note].filter(Boolean).join(' · ') : note,
     },
     user,
     'receipt',
@@ -861,16 +1183,36 @@ route('get', 'patients/:id/history', ADMIN, ({ db, params }) => {
 
 // --- Sales ----------------------------------------------------------------
 
-route('get', 'sales', ADMIN, ({ db, query }) => {
+// A sale as a pharmacist sees it: no cost or profit (the admin's).
+const forCashier = (sale: any): any => {
+  if (!sale) return sale;
+  const { costTotal: _c, returnedCost: _rc, profit: _p, margin: _m, costEstimated: _e, ...rest } = sale;
+  return {
+    ...rest,
+    items: (sale.items ?? []).map(({ unitCost: _u, costTotal: _lc, returnedCost: _lr, profit: _lp, margin: _lm, batches, ...l }: any) => ({
+      ...l,
+      ...(batches ? { batches: batches.map(({ purchaseCost: _pc, ...b }: any) => b) } : {}),
+    })),
+    returns: (sale.returns ?? []).map(({ cost: _rc2, items, ...r }: any) => ({ ...r, items: (items ?? []).map(({ cost: _ic, ...i }: any) => i) })),
+  };
+};
+const shownSale = (user: Actor, sale: any) => (user.role === 'admin' ? sale : forCashier(sale));
+
+route('get', 'sales', ADMIN, ({ db, query, user }) => {
   const date = query.get('date');
   const from = query.get('from');
   const to = query.get('to');
   const search = query.get('search') ?? '';
   const doctorId = query.get('doctorId') ?? '';
   const method = query.get('paymentMethod') ?? '';
+  const soldByIn = query.get('soldBy') ?? '';
+  const soldBy = soldByIn === 'me' ? user.id : soldByIn;
+  if (soldBy && !db.users.some((u) => u.id === soldBy)) throw new ApiError(422, 'User is not valid');
   if (method && !PAYMENT_METHODS.includes(method as PaymentMethod)) throw new ApiError(422, 'Unknown payment method');
   return db.sales
     .filter((s) => {
+      // My Sales: those the user took payment for and those paid for their bills.
+      if (soldBy && s.soldBy.id !== soldBy && s.bill?.by.id !== soldBy) return false;
       if (doctorId && s.doctor?.id !== doctorId) return false;
       if (method && methodOf(s.payment) !== method) return false;
       const day = localDay(s.createdAt);
@@ -880,7 +1222,7 @@ route('get', 'sales', ADMIN, ({ db, query }) => {
       return matches(search, s.invoiceNo, s.patient?.name, s.patient?.phone, s.doctor?.name);
     })
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .map((s) => withProfit(db, s));
+    .map((s) => shownSale(user, withProfit(db, s)));
 });
 
 // One row per medicine sold in a period: company, quantity, cost, sale, profit, margin.
@@ -955,25 +1297,34 @@ route('get', 'sales/by-medicine', ADMIN, ({ db, query }) => {
 route('get', 'sales/next-number', ADMIN, ({ db }) => ({ invoiceNo: `INV-${pad(db.counters.invoice + 1)}` }));
 
 // Invoices show the patient, so they are for pharmacy staff only.
-route('get', 'sales/:id', ADMIN, ({ db, params }) => {
+route('get', 'sales/:id', ADMIN, ({ db, params, user }) => {
   const sale = db.sales.find((s) => s.id === params.id);
   if (!sale) throw new ApiError(404, 'Invoice not found');
-  return withProfit(db, sale);
+  return shownSale(user, withProfit(db, sale));
 });
 
 route('post', 'sales/:id/returns', ADMIN, ({ db, params, body, user }) => {
   const prev = alreadyProcessed(db, body.clientRequestId);
-  if (prev) return withProfit(db, db.sales.find((s) => s.id === prev)!);
-  requireShift(db, user);
+  if (prev) return shownSale(user, withProfit(db, db.sales.find((s) => s.id === prev)!));
+  requireCashShift(db, user);
   const sale = createReturn(db, params.id, body, user);
   markProcessed(db, body.clientRequestId, sale.id);
-  return withProfit(db, sale);
+  return shownSale(user, withProfit(db, sale));
 });
 
 route('post', 'sales', ADMIN, ({ db, body, user }) => {
   const prev = alreadyProcessed(db, body.clientRequestId);
-  if (prev) return db.sales.find((s) => s.id === prev);
-  requireShift(db, user);
+  if (prev) return shownSale(user, db.sales.find((s) => s.id === prev));
+  requireCashShift(db, user);
+  // billId: the pending bill from the bill counter this sale pays (once).
+  let bill: Bill | null = null;
+  if (body.billId) {
+    bill = bills(db).find((b) => b.id === body.billId) ?? null;
+    if (!bill) throw new ApiError(404, 'Bill not found');
+    if (bill.status === 'paid')
+      throw new ApiError(409, `${bill.billNo} is already paid${bill.invoiceNo ? ` (${bill.invoiceNo})` : ''}`);
+    if (bill.status === 'cancelled') throw new ApiError(409, `${bill.billNo} was cancelled`);
+  }
   const method: PaymentMethod = body.paymentMethod || 'cash';
   if (!PAYMENT_METHODS.includes(method)) throw new ApiError(422, 'Choose cash, card, Easypaisa, JazzCash or bank transfer');
   const reference = typeof body.paymentRef === 'string' ? body.paymentRef.trim() : '';
@@ -984,22 +1335,43 @@ route('post', 'sales', ADMIN, ({ db, body, user }) => {
     cash = Number(body.cashReceived);
     const due = round2(
       (Array.isArray(body.items) ? body.items : []).reduce(
-        (s: number, it: any) => s + (db.medicines.find((m) => m.id === it.medicineId)?.salePrice ?? 0) * Number(it.quantity),
+        (s: number, it: any) => {
+          const m = db.medicines.find((x) => x.id === it.medicineId);
+          return s + (m?.salePrice ?? 0) * (Number(it.quantity) || 0) + (m ? (boxPriceOf(m) ?? 0) : 0) * (Number(it.boxes) || 0);
+        },
         0,
       ),
     );
-    if (!Number.isFinite(cash) || cash < due)
-      throw new ApiError(422, `Cash received is less than the total (${due.toFixed(2)})`);
+    const off = readDiscount(db, body, due);
+    if (!Number.isFinite(cash) || cash < round2(due - off.amount))
+      throw new ApiError(422, `Cash received is less than the total (${round2(due - off.amount).toFixed(2)})`);
   }
-  const sale = createSale(db, { patientId: body.patientId, doctorId: body.doctorId, items: body.items, by: user });
+  const sale = createSale(db, {
+    patientId: body.patientId,
+    doctorId: body.doctorId,
+    items: body.items,
+    by: user,
+    discount: body.discount,
+    discountPercent: body.discountPercent,
+  });
   sale.payment =
     method !== 'cash'
       ? { method, ...(reference ? { reference } : {}) }
       : cash !== null
         ? { method, cash: round2(cash), change: round2(cash - sale.grandTotal) }
         : { method };
+  if (bill) {
+    sale.bill = { id: bill.id, billNo: bill.billNo, by: bill.createdBy };
+    Object.assign(bill, {
+      status: 'paid',
+      paidAt: sale.createdAt,
+      paidBy: { id: user.id, name: user.name },
+      saleId: sale.id,
+      invoiceNo: sale.invoiceNo,
+    });
+  }
   markProcessed(db, body.clientRequestId, sale.id);
-  return sale;
+  return shownSale(user, sale);
 });
 
 // Sales -> one row per medicine (summary) and one per line, with current
@@ -1119,6 +1491,12 @@ const sourceOf = (pr: PurchaseRequest): PurchaseRequestSource =>
 // batch number defaults to the order number, the quantity to the bill's (0
 // leaves the line out). Same rules as the backend.
 type StockIn = NonNullable<PurchaseRequest['stockReceived']>[number];
+// Units in one of a line's quantity: its box size when ordered by the box.
+const lineSize = (l: { packSize?: number }) => ((l.packSize ?? 0) >= 2 ? l.packSize! : 1);
+const packOfLine = (unit: unknown, m: { packSize?: number | null }, label: string) => {
+  const n = unitSize(unit, m, label);
+  return n > 1 ? { packSize: n } : {};
+};
 const readStockIn = (pr: PurchaseRequest, input: unknown): StockIn[] => {
   if (!Array.isArray(input) || input.length === 0)
     throw new ApiError(422, 'Enter the expiry date of each medicine received, so it can be added to the stock');
@@ -1134,7 +1512,17 @@ const readStockIn = (pr: PurchaseRequest, input: unknown): StockIn[] => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)) throw new ApiError(422, `Expiry date of ${l.medicineName} is not a valid date`);
     if (isExpired(expiryDate)) throw new ApiError(422, `${l.medicineName}: that expiry date has passed`);
     const batchNo = String(x.batchNo ?? '').trim() || pr.requestNo;
-    return { medicineId: l.medicineId, medicineName: l.medicineName, batchNo, expiryDate, quantity, purchaseCost: l.unitPrice };
+    // On a line ordered by the box the quantity is boxes: units = boxes x box size.
+    const size = lineSize(l);
+    return {
+      medicineId: l.medicineId,
+      medicineName: l.medicineName,
+      batchNo,
+      expiryDate,
+      quantity: quantity * size,
+      ...(size > 1 ? { boxes: quantity, packSize: size } : {}),
+      purchaseCost: round4(l.unitPrice / size),
+    };
   });
   if (byId.size) throw new ApiError(422, "That medicine is not on this order's bill");
   const kept = lines.filter((x): x is StockIn => x !== null);
@@ -1151,7 +1539,13 @@ const addStockIn = (db: DB, pr: PurchaseRequest, lines: StockIn[], user: Actor) 
       throw new ApiError(409, `Batch ${b.batchNo} already exists with expiry ${b.expiryDate}. Use a different batch number.`);
   }
   for (const x of lines)
-    receiveStock(db, db.medicines.find((y) => y.id === x.medicineId)!, { ...x, note: `From ${pr.requestNo}` }, { id: user.id, name: user.name }, 'receipt');
+    receiveStock(
+      db,
+      db.medicines.find((y) => y.id === x.medicineId)!,
+      { batchNo: x.batchNo, expiryDate: x.expiryDate, quantity: x.quantity, purchaseCost: x.purchaseCost, note: `From ${pr.requestNo}` },
+      { id: user.id, name: user.name },
+      'receipt',
+    );
   pr.stockReceived = lines;
   pr.stockReceivedAt = new Date().toISOString();
 };
@@ -1164,6 +1558,24 @@ const findPR = (db: DB, id: string, user: Actor) => {
   if (user.role === 'vendor' && pr.vendor?.id !== user.id) throw new ApiError(403, 'This order was not sent to you');
   return pr;
 };
+// The old bill, written when an order is sent: every line at the inventory's
+// purchase cost (per box on a box line); a new medicine has no price yet.
+const orderBillOf = (db: DB, items: PurchaseRequest['items'], by: { id: string; name: string }, at = new Date().toISOString()) => {
+  const lines = items.map((l) => {
+    const c = l.newMedicine ? undefined : db.medicines.find((m) => m.id === l.medicineId)?.purchaseCost;
+    const unitPrice = c == null ? null : round2(c * lineSize(l));
+    return {
+      medicineId: l.medicineId,
+      medicineName: l.medicineName,
+      quantity: l.quantity,
+      ...(lineSize(l) > 1 ? { packSize: l.packSize } : {}),
+      unitPrice,
+      amount: unitPrice == null ? null : round2(unitPrice * l.quantity),
+    };
+  });
+  return { items: lines, total: round2(lines.reduce((s, x) => s + (x.amount ?? 0), 0)), at, by };
+};
+
 // What a vendor sees: the order, not whose prescriptions it came from.
 const forVendor = (pr: PurchaseRequest, db?: DB) => ({
   id: pr.id,
@@ -1171,9 +1583,13 @@ const forVendor = (pr: PurchaseRequest, db?: DB) => ({
   status: pr.status,
   vendor: pr.vendor,
   note: pr.note,
-  items: pr.items.map(({ soldQty: _s, ...l }) =>
-    db ? { ...l, lastPrice: db.medicines.find((m) => m.id === l.medicineId)?.purchaseCost ?? 0 } : l,
-  ),
+  // lastPrice: the old bill's price (orders sent before it: today's cost).
+  items: pr.items.map(({ soldQty: _s, ...l }) => {
+    const sent = pr.orderBill?.items.find((x) => x.medicineId === l.medicineId);
+    if (sent) return { ...l, lastPrice: sent.unitPrice ?? 0 };
+    return db ? { ...l, lastPrice: round2((db.medicines.find((m) => m.id === l.medicineId)?.purchaseCost ?? 0) * lineSize(l)) } : l;
+  }),
+  orderBill: pr.orderBill ?? null,
   history: pr.history.filter((h) => h.status !== 'pending'),
   orderedAt: pr.history.find((h) => h.status === 'ordered')?.at ?? null,
   bill: pr.bill ?? null,
@@ -1182,7 +1598,7 @@ const forVendor = (pr: PurchaseRequest, db?: DB) => ({
   updatedAt: pr.updatedAt,
 });
 // Doctors see what is bought, not what the pharmacy pays for it.
-const forDoctor = ({ bill: _b, payment: _p, priceUpdates: _u, ...pr }: PurchaseRequest) => ({ ...pr, source: sourceOf(pr as PurchaseRequest) });
+const forDoctor = ({ bill: _b, orderBill: _o, payment: _p, priceUpdates: _u, plannedVendor: _v, ...pr }: PurchaseRequest) => ({ ...pr, source: sourceOf(pr as PurchaseRequest) });
 const showPR = (pr: PurchaseRequest, user: Actor) =>
   user.role === 'vendor' ? forVendor(pr) : user.role === 'doctor' ? forDoctor(pr) : { ...pr, source: sourceOf(pr) };
 const PR_READ: UserRole[] = ['admin', 'doctor', 'vendor'];
@@ -1256,17 +1672,21 @@ const findVendorUser = (db: DB, vendorId: unknown) => {
   return v;
 };
 
-function createManualOrder(db: DB, body: any, user: Actor) {
-  const v = findVendorUser(db, body.vendorId);
-  const input: any[] = Array.isArray(body.items) ? body.items : [];
+const byCompany = (items: PurchaseRequest['items']) =>
+  [...items].sort((a, b) => a.company.localeCompare(b.company) || a.medicineName.localeCompare(b.medicineName));
+
+// The lines of an order made by hand, checked, in the order given.
+function manualItems(db: DB, inputIn: unknown): PurchaseRequest['items'] {
+  const input: any[] = Array.isArray(inputIn) ? inputIn : [];
   if (input.length === 0) throw new ApiError(422, 'Add at least one medicine');
   const seen = new Set<string>();
-  const items: PurchaseRequest['items'] = input.map((it) => {
+  return input.map((it) => {
     if (it?.newMedicine) {
       const nm = it.newMedicine;
       const name = required(nm.name, 'New medicine name');
       const dosageForm = String(nm.dosageForm ?? '').trim();
       if (dosageForm && !DOSAGE_FORMS.includes(dosageForm as never)) throw new ApiError(422, 'Unknown dosage form');
+      const { packSize: newPackSize } = readPack({ packSize: nm.packSize });
       const line = {
         medicineId: uid('m'),
         medicineName: name,
@@ -1276,6 +1696,8 @@ function createManualOrder(db: DB, body: any, user: Actor) {
         dosageForm: (dosageForm || undefined) as PurchaseRequest['items'][number]['dosageForm'],
         soldQty: 0,
         quantity: positiveInt(it.quantity, `Quantity for ${name}`),
+        ...packOfLine(it.unit, { packSize: newPackSize }, name),
+        ...(newPackSize ? { newPackSize } : {}),
         newMedicine: true,
       };
       const k = medKey(line.medicineName, line.company, line.strength);
@@ -1297,9 +1719,48 @@ function createManualOrder(db: DB, body: any, user: Actor) {
       dosageForm: m.dosageForm,
       soldQty: 0,
       quantity: positiveInt(it.quantity, `Quantity for ${m.name}`),
+      ...packOfLine(it.unit, m, m.name),
     };
   });
-  items.sort((a, b) => a.company.localeCompare(b.company) || a.medicineName.localeCompare(b.medicineName));
+}
+
+// The lines of a request made from a doctor's sales, checked, in the order given.
+function doctorItems(db: DB, inputIn: unknown): PurchaseRequest['items'] {
+  const input: any[] = Array.isArray(inputIn) ? inputIn : [];
+  if (input.length === 0) throw new ApiError(422, 'Select at least one medicine');
+  const seen = new Set<string>();
+  return input.map((it) => {
+    if (seen.has(it?.medicineId)) throw new ApiError(422, 'The same medicine is listed twice');
+    seen.add(it?.medicineId);
+    const m = findMedicine(db, it?.medicineId);
+    const sold = Number(it.soldQty);
+    return {
+      medicineId: m.id,
+      medicineName: m.name,
+      company: m.company,
+      formula: m.formula,
+      strength: m.strength,
+      dosageForm: m.dosageForm,
+      soldQty: Number.isInteger(sold) && sold > 0 ? sold : 0,
+      quantity: positiveInt(it.quantity, `Quantity for ${m.name}`),
+      ...packOfLine(it.unit, m, m.name),
+    };
+  });
+}
+
+function doctorPeriod(db: DB, body: any, user: Actor) {
+  const doctorId = user.role === 'doctor' ? user.id : body.doctorId;
+  const d = db.users.find((u) => u.id === doctorId && u.role === 'doctor');
+  if (!d) throw new ApiError(404, 'Doctor not found');
+  const from = validDate(body.from, 'From');
+  const to = validDate(body.to, 'To');
+  if (from > to) throw new ApiError(422, 'From date must be before To date');
+  return { d, from, to };
+}
+
+function createManualOrder(db: DB, body: any, user: Actor) {
+  const v = findVendorUser(db, body.vendorId);
+  const items = byCompany(manualItems(db, body.items));
   const by = { id: user.id, name: user.name };
   const now = new Date().toISOString();
   db.counters.purchaseRequest += 1;
@@ -1315,6 +1776,7 @@ function createManualOrder(db: DB, body: any, user: Actor) {
     status: 'ordered',
     source: 'staff',
     vendor: { id: v.id, name: v.name },
+    orderBill: orderBillOf(db, items, by, now),
     createdBy: by,
     history: [{ status: 'ordered', at: now, by }],
   };
@@ -1332,32 +1794,8 @@ route('post', 'purchase-requests', ADMIN_DOCTOR, ({ db, body, user }) => {
   }
   // The admin's own order (no doctor): picked or new medicines, straight to a vendor.
   if (user.role !== 'doctor' && !body.doctorId) return createManualOrder(db, body, user);
-  const doctorId = user.role === 'doctor' ? user.id : body.doctorId;
-  const d = db.users.find((u) => u.id === doctorId && u.role === 'doctor');
-  if (!d) throw new ApiError(404, 'Doctor not found');
-  const from = validDate(body.from, 'From');
-  const to = validDate(body.to, 'To');
-  if (from > to) throw new ApiError(422, 'From date must be before To date');
-  const input: any[] = Array.isArray(body.items) ? body.items : [];
-  if (input.length === 0) throw new ApiError(422, 'Select at least one medicine');
-  const seen = new Set<string>();
-  const items = input.map((it) => {
-    if (seen.has(it.medicineId)) throw new ApiError(422, 'The same medicine is listed twice');
-    seen.add(it.medicineId);
-    const m = findMedicine(db, it.medicineId);
-    const sold = Number(it.soldQty);
-    return {
-      medicineId: m.id,
-      medicineName: m.name,
-      company: m.company,
-      formula: m.formula,
-      strength: m.strength,
-      dosageForm: m.dosageForm,
-      soldQty: Number.isInteger(sold) && sold > 0 ? sold : 0,
-      quantity: positiveInt(it.quantity, `Quantity for ${m.name}`),
-    };
-  });
-  items.sort((a, b) => a.company.localeCompare(b.company) || a.medicineName.localeCompare(b.medicineName));
+  const { d, from, to } = doctorPeriod(db, body, user);
+  const items = byCompany(doctorItems(db, body.items));
   const by = { id: user.id, name: user.name };
   const now = new Date().toISOString();
   db.counters.purchaseRequest += 1;
@@ -1380,6 +1818,59 @@ route('post', 'purchase-requests', ADMIN_DOCTOR, ({ db, body, user }) => {
   return showPR(pr, user);
 });
 
+// Each line with its own vendor: one request per vendor (see the API).
+route('post', 'purchase-requests/split', ADMIN_ONLY, ({ db, body, user }) => {
+  const fromDoctor = !!body.doctorId;
+  const input: any[] = Array.isArray(body.items) ? body.items : [];
+  if (input.length === 0) throw new ApiError(422, 'Add at least one medicine');
+  const vendorOf = input.map((it) => String(it?.vendorId ?? '').trim());
+  if (!fromDoctor && vendorOf.some((v) => !v)) throw new ApiError(422, 'Choose a vendor for every medicine');
+  const vendors = new Map([...new Set(vendorOf.filter(Boolean))].map((v) => [v, findVendorUser(db, v)]));
+  const period = fromDoctor ? doctorPeriod(db, body, user) : null;
+  const all = fromDoctor ? doctorItems(db, input) : manualItems(db, input);
+  const groups = new Map<string, PurchaseRequest['items']>();
+  all.forEach((line, i) => groups.set(vendorOf[i], [...(groups.get(vendorOf[i]) ?? []), line]));
+  const by = { id: user.id, name: user.name };
+  const note = String(body.note ?? '').trim();
+  const made: PurchaseRequest[] = [];
+  for (const [v, lines] of groups) {
+    const key = body.clientRequestId ? `${body.clientRequestId}#${v || 'none'}` : '';
+    const prev = alreadyProcessed(db, key);
+    const old = prev && db.purchaseRequests.find((p) => p.id === prev);
+    if (old) {
+      made.push(old);
+      continue;
+    }
+    const vendor = v ? vendors.get(v)! : null;
+    const items = byCompany(lines);
+    const now = new Date().toISOString();
+    db.counters.purchaseRequest += 1;
+    const base = { id: uid('pr'), requestNo: `PR-${pad(db.counters.purchaseRequest)}`, createdAt: now, updatedAt: now, items, note, source: 'staff' as const, createdBy: by };
+    const pr: PurchaseRequest = period
+      ? {
+          ...base,
+          doctor: { id: period.d.id, name: period.d.name },
+          period: { from: period.from, to: period.to },
+          status: 'pending',
+          ...(vendor ? { plannedVendor: { id: vendor.id, name: vendor.name } } : {}),
+          history: [{ status: 'pending', at: now, by }],
+        }
+      : {
+          ...base,
+          doctor: null,
+          period: null,
+          status: 'ordered',
+          vendor: { id: vendor!.id, name: vendor!.name },
+          orderBill: orderBillOf(db, items, by, now),
+          history: [{ status: 'ordered', at: now, by }],
+        };
+    db.purchaseRequests.push(pr);
+    markProcessed(db, key, pr.id);
+    made.push(pr);
+  }
+  return made.map((p) => showPR(p, user));
+});
+
 route('put', 'purchase-requests/:id/status', ['admin', 'vendor'], ({ db, params, body, user }) => {
   const pr = findPR(db, params.id, user);
   const status = body.status;
@@ -1392,8 +1883,10 @@ route('put', 'purchase-requests/:id/status', ['admin', 'vendor'], ({ db, params,
   if (!(PR_NEXT[source][pr.status] ?? []).includes(status))
     throw new ApiError(409, `A ${pr.status} ${source === 'doctor' ? "doctor's request" : 'vendor order'} cannot be marked ${status}`);
   if (status === 'ordered') {
-    const v = findVendorUser(db, body.vendorId);
+    // The vendor it was made for, unless the admin picks another.
+    const v = findVendorUser(db, body.vendorId || pr.plannedVendor?.id);
     pr.vendor = { id: v.id, name: v.name };
+    pr.orderBill = orderBillOf(db, pr.items, { id: user.id, name: user.name });
   }
   // Dispatching brings the vendor's bill: a price above 0 for every line.
   let bill: PurchaseRequest['bill'] = null;
@@ -1405,21 +1898,47 @@ route('put', 'purchase-requests/:id/status', ['admin', 'vendor'], ({ db, params,
       if (byId.has(p?.medicineId)) throw new ApiError(422, 'The same medicine is listed twice');
       byId.set(p?.medicineId, p);
     }
-    const items = pr.items.map((l) => {
+    // A line the vendor cannot supply: { medicineId, rejected: true, reason? }.
+    const rejected: RejectedLine[] = [];
+    const priced = pr.items.map((l) => {
       const p = byId.get(l.medicineId);
       if (!p) throw new ApiError(422, `Enter a price for ${l.medicineName}`);
       byId.delete(l.medicineId);
+      if (p.rejected === true) {
+        const reason = String(p.reason ?? '').trim();
+        if (reason.length > 120) throw new ApiError(422, `Reason for ${l.medicineName} is too long (at most 120 characters)`);
+        rejected.push({
+          medicineId: l.medicineId,
+          medicineName: l.medicineName,
+          company: l.company,
+          quantity: l.quantity,
+          ...(lineSize(l) > 1 ? { packSize: l.packSize } : {}),
+          reason,
+        });
+        return null;
+      }
       const unitPrice = round2(Number(p.unitPrice));
       if (!Number.isFinite(unitPrice) || unitPrice <= 0) throw new ApiError(422, `Price of ${l.medicineName} must be more than 0`);
-      return { medicineId: l.medicineId, medicineName: l.medicineName, quantity: l.quantity, unitPrice, amount: round2(unitPrice * l.quantity) };
+      return {
+        medicineId: l.medicineId,
+        medicineName: l.medicineName,
+        quantity: l.quantity,
+        ...(lineSize(l) > 1 ? { packSize: l.packSize } : {}),
+        unitPrice,
+        amount: round2(unitPrice * l.quantity),
+      };
     });
     if (byId.size) throw new ApiError(422, 'That medicine is not on this order');
-    bill = { items, total: round2(items.reduce((n, x) => n + x.amount, 0)), at: new Date().toISOString(), by: { id: user.id, name: user.name } };
+    const items = priced.filter((x): x is NonNullable<typeof x> => x !== null);
+    if (items.length === 0)
+      throw new ApiError(422, 'Every medicine is rejected: keep at least one on the bill, or ask the pharmacy to cancel the order');
+    bill = { items, rejected, total: round2(items.reduce((n, x) => n + x.amount, 0)), at: new Date().toISOString(), by: { id: user.id, name: user.name } };
   }
   if (status === 'received' && source === 'staff' && !pr.bill) throw new ApiError(409, 'This order has no bill from the vendor yet');
   // Receiving a vendor order: the bill's prices become the purchase cost; new
   // sale prices may come with it (checked before anything changes).
-  type PriceIn = { medicineId: string; purchaseCost?: number; salePrice?: number };
+  // packPrice: box sale price; null or '' = units per box x sale price; left out = unchanged.
+  type PriceIn = { medicineId: string; purchaseCost?: number; salePrice?: number; packPrice?: number | null | '' };
   const inPrices: PriceIn[] = status === 'received' && source === 'staff' && Array.isArray(body.prices) ? body.prices : [];
   const seen = new Set<string>();
   for (const p of inPrices) {
@@ -1430,12 +1949,20 @@ route('put', 'purchase-requests/:id/status', ['admin', 'vendor'], ({ db, params,
     for (const [k, label] of [['purchaseCost', 'Purchase cost'], ['salePrice', 'Sale price']] as const)
       if (p[k] != null && (!Number.isFinite(Number(p[k])) || Number(p[k]) < 0))
         throw new ApiError(422, `${label} of ${line.medicineName} must be 0 or more`);
+    if ('packPrice' in p && p.packPrice !== null && p.packPrice !== '' && !(Number(p.packPrice) > 0))
+      throw new ApiError(422, `Box sale price of ${line.medicineName} must be more than 0`);
   }
+  const packIn = (id: string): number | null | undefined => {
+    const p = inPrices.find((x) => x.medicineId === id);
+    if (!p || !('packPrice' in p)) return undefined;
+    return p.packPrice === null || p.packPrice === '' ? null : round2(Number(p.packPrice));
+  };
   const prices: PriceIn[] =
     status === 'received' && source === 'staff'
       ? pr.bill!.items.map((l) => ({
           medicineId: l.medicineId,
-          purchaseCost: l.unitPrice,
+          // Per unit: the bill's price is per box on a line ordered by the box.
+          purchaseCost: round4(l.unitPrice / lineSize(l)),
           salePrice: inPrices.find((p) => p.medicineId === l.medicineId)?.salePrice,
         }))
       : [];
@@ -1446,7 +1973,11 @@ route('put', 'purchase-requests/:id/status', ['admin', 'vendor'], ({ db, params,
     .map(({ m }) => m!.name);
   if (missing.length) throw new ApiError(422, `Set a new sale price for ${missing.join(', ')}: the cost changed on the bill`);
   // New medicines join the inventory now, so they need a sale price.
-  const fresh = status === 'received' && source === 'staff' ? pr.items.filter((l) => l.newMedicine && !db.medicines.some((m) => m.id === l.medicineId)) : [];
+  // Only what is on the bill arrives: a rejected line is left out.
+  const fresh =
+    status === 'received' && source === 'staff'
+      ? pr.items.filter((l) => l.newMedicine && pr.bill!.items.some((b) => b.medicineId === l.medicineId) && !db.medicines.some((m) => m.id === l.medicineId))
+      : [];
   const unpriced = fresh.filter((l) => !(Number(prices.find((p) => p.medicineId === l.medicineId)?.salePrice) > 0)).map((l) => l.medicineName);
   if (unpriced.length) throw new ApiError(422, `Set a sale price for the new medicine(s) ${unpriced.join(', ')}`);
   const taken = db.medicines.find((m) => fresh.some((l) => medKey(l.medicineName, l.company, l.strength) === medKey(m.name, m.company, m.strength)));
@@ -1467,8 +1998,10 @@ route('put', 'purchase-requests/:id/status', ['admin', 'vendor'], ({ db, params,
       // A new medicine on the order: added with the bill's cost and its sale price.
       const line = fresh.find((l) => l.medicineId === p.medicineId);
       if (!line) continue;
-      const purchaseCost = round2(Number(p.purchaseCost));
+      const purchaseCost = round4(Number(p.purchaseCost));
       const salePrice = round2(Number(p.salePrice));
+      const newPack = line.newPackSize ?? 0;
+      const packPrice = newPack ? (packIn(line.medicineId) ?? null) : null;
       db.medicines.push({
         id: line.medicineId,
         name: line.medicineName,
@@ -1479,30 +2012,59 @@ route('put', 'purchase-requests/:id/status', ['admin', 'vendor'], ({ db, params,
         dosageForm: line.dosageForm,
         purchaseCost,
         salePrice,
+        packSize: newPack,
+        packPrice,
         minStock: 0,
         batches: [],
-        priceHistory: [{ changedAt: now, changedBy: user.name, purchaseCost, salePrice }],
+        priceHistory: [{ changedAt: now, changedBy: user.name, purchaseCost, salePrice, ...(packPrice != null ? { packPrice } : {}) }],
         createdAt: now,
         updatedAt: now,
       } as MedicineRecord);
-      done.push({ medicineId: line.medicineId, medicineName: line.medicineName, oldPurchaseCost: 0, purchaseCost, oldSalePrice: 0, salePrice, stockUpdated: 0, added: true });
+      done.push({
+        medicineId: line.medicineId,
+        medicineName: line.medicineName,
+        oldPurchaseCost: 0,
+        purchaseCost,
+        oldSalePrice: 0,
+        salePrice,
+        ...(packPrice != null ? { packPrice } : {}),
+        stockUpdated: 0,
+        added: true,
+      });
       continue;
     }
-    const purchaseCost = p.purchaseCost == null ? m.purchaseCost : round2(Number(p.purchaseCost));
+    const purchaseCost = p.purchaseCost == null ? m.purchaseCost : round4(Number(p.purchaseCost));
     const salePrice = p.salePrice == null ? m.salePrice : round2(Number(p.salePrice));
-    if (purchaseCost === m.purchaseCost && salePrice === m.salePrice) continue;
-    const change = { medicineId: m.id, medicineName: m.name, oldPurchaseCost: m.purchaseCost, purchaseCost, oldSalePrice: m.salePrice, salePrice, stockUpdated: 0 };
+    // A box price only means something on a medicine with a box size.
+    const oldPack = m.packPrice ?? null;
+    const asked = packIn(m.id);
+    const newPack = asked === undefined || !hasPack(m) ? oldPack : asked;
+    if (purchaseCost === m.purchaseCost && salePrice === m.salePrice && newPack === oldPack) continue;
+    const change: NonNullable<PurchaseRequest['priceUpdates']>[number] = {
+      medicineId: m.id,
+      medicineName: m.name,
+      oldPurchaseCost: m.purchaseCost,
+      purchaseCost,
+      oldSalePrice: m.salePrice,
+      salePrice,
+      ...(newPack !== oldPack
+        ? { ...(oldPack != null ? { oldPackPrice: oldPack } : {}), ...(newPack != null ? { packPrice: newPack } : {}) }
+        : {}),
+      stockUpdated: 0,
+    };
     if (body.updateStock === true && purchaseCost !== m.purchaseCost)
       for (const b of m.batches)
         if (b.quantity > 0) {
           b.purchaseCost = purchaseCost;
           change.stockUpdated += b.quantity;
         }
-    Object.assign(m, { purchaseCost, salePrice, updatedAt: now });
-    m.priceHistory.push({ changedAt: now, changedBy: user.name, purchaseCost, salePrice });
+    Object.assign(m, { purchaseCost, salePrice, packPrice: newPack, updatedAt: now });
+    m.priceHistory.push({ changedAt: now, changedBy: user.name, purchaseCost, salePrice, ...(newPack != null ? { packPrice: newPack } : {}) });
     done.push(change);
   }
   if (done.length) pr.priceUpdates = done;
+  // The bill is what this vendor charges now: their price list follows it.
+  if (pr.vendor) for (const p of prices) learnPrice(db, pr.vendor.id, p.medicineId, p.purchaseCost!, user);
   // Stock goes in after the prices, so new medicines exist by then.
   if (stockIn) addStockIn(db, pr, stockIn, user);
   return showPR(pr, user);
@@ -1537,6 +2099,27 @@ route('put', 'purchase-requests/:id/payment', ADMIN_ONLY, ({ db, params, body, u
 // One session per shift. expected = opening + cash sales - refunds + in - out,
 // with sales and refunds read by time while it was open.
 const drawerSummary = (db: DB, s: DrawerSession): DrawerSummary => {
+  if (counterOfShift(s) === 'bill') {
+    // A bill counter: the bills it sent and what became of them.
+    const list = bills(db).filter((b) => b.shiftId === s.id);
+    const count = (st: Bill['status']) => list.filter((b) => b.status === st).length;
+    return {
+      salesCount: 0,
+      salesTotal: 0,
+      cashSalesTotal: 0,
+      byMethod: {},
+      refundsCount: 0,
+      refundsTotal: 0,
+      cashIn: 0,
+      cashOut: 0,
+      expectedCash: 0,
+      billsCount: list.length,
+      billsTotal: round2(list.filter((b) => b.status !== 'cancelled').reduce((n, b) => n + b.total, 0)),
+      billsPaid: count('paid'),
+      billsPending: count('pending'),
+      billsCancelled: count('cancelled'),
+    };
+  }
   const from = s.openedAt;
   const to = s.closedAt ?? new Date().toISOString();
   const sales = db.sales.filter((x) => x.createdAt >= from && x.createdAt <= to);
@@ -1562,16 +2145,43 @@ const drawerSummary = (db: DB, s: DrawerSession): DrawerSummary => {
   };
 };
 const drawers = (db: DB) => (db.drawers ??= []);
-const openDrawer = (db: DB) => drawers(db).find((s) => s.status === 'open');
-const drawerView = (db: DB, s: DrawerSession) => ({ ...s, summary: s.status === 'open' ? drawerSummary(db, s) : s.summary });
+const bills = (db: DB) => (db.bills ??= []);
+// Shifts from before counters have none: they were cash counters.
+const counterOfShift = (s: DrawerSession): Counter => s.counter ?? 'cash';
+const COUNTER_NAME: Record<Counter, string> = { cash: 'cash counter', bill: 'bill counter' };
+const ownShift = (db: DB, user: Actor) => drawers(db).find((s) => s.status === 'open' && s.openedBy.id === user.id);
+const cashShift = (db: DB) => drawers(db).find((s) => s.status === 'open' && counterOfShift(s) === 'cash');
+const drawerView = (db: DB, s: DrawerSession) => ({
+  ...s,
+  counter: counterOfShift(s),
+  summary: s.status === 'open' ? drawerSummary(db, s) : s.summary,
+});
 const SHIFT_NAME: Record<Shift, string> = { morning: 'morning', evening: 'evening' };
-// Sales and returns happen in an open shift: the pharmacist's own, or any for an admin.
+const describeShift = (s: DrawerSession) =>
+  `${s.openedBy.name}'s ${SHIFT_NAME[s.shift]} shift (${COUNTER_NAME[counterOfShift(s)]})`;
+// The shift the user works under: their own, or for an admin the cash counter.
 const requireShift = (db: DB, user: Actor) => {
-  const s = openDrawer(db);
-  if (!s) throw new ApiError(409, 'Start a shift first (POS → Start shift)');
-  if (user.role !== 'admin' && s.openedBy.id !== user.id)
-    throw new ApiError(409, `${s.openedBy.name}'s ${SHIFT_NAME[s.shift]} shift is still open. It must be closed before you can work.`);
-  return s;
+  const own = ownShift(db, user);
+  if (own) return own;
+  const cash = user.role === 'admin' ? cashShift(db) : undefined;
+  if (cash) return cash;
+  throw new ApiError(409, 'Start a shift first (POS → Start shift)');
+};
+// Money is taken at the cash counter: a pharmacist on it, or an admin.
+const requireCashShift = (db: DB, user: Actor) => {
+  const own = ownShift(db, user);
+  if (own && counterOfShift(own) === 'cash') return own;
+  if (own) throw new ApiError(409, 'You are on the bill counter: send the bill to the cash counter, where it is paid');
+  const cash = cashShift(db);
+  if (cash && user.role === 'admin') return cash;
+  if (cash) throw new ApiError(409, `${describeShift(cash)} is open. Start a bill counter shift, or wait until it is closed.`);
+  throw new ApiError(409, 'Start a shift first (POS → Start shift)');
+};
+const requireBillShift = (db: DB, user: Actor) => {
+  const own = ownShift(db, user);
+  if (own && counterOfShift(own) === 'bill') return own;
+  if (own) throw new ApiError(409, 'You are on the cash counter: take the payment here instead of sending a bill');
+  throw new ApiError(409, 'Start a bill counter shift first (POS → Start shift)');
 };
 const drawerAmount = (v: any, label: string) => {
   const n = Number(v);
@@ -1593,6 +2203,7 @@ route('get', 'settings/receipt', ADMIN, ({ db }) => ({
   updatedAt: null,
   updatedBy: null,
   ...(db.receipt ?? {}),
+  layout: db.receipt?.layout ? normalizeLayout(db.receipt.layout) : DEFAULT_BILL_LAYOUT,
 }));
 route('put', 'settings/receipt', ADMIN_ONLY, ({ db, body, user }) => {
   const value: Record<string, unknown> = {};
@@ -1603,6 +2214,28 @@ route('put', 'settings/receipt', ADMIN_ONLY, ({ db, body, user }) => {
   }
   if (!value.name) throw new ApiError(422, 'Shop name is required');
   value.showBatch = body.showBatch !== false;
+  // logo: a PNG / JPEG / WebP data URL, '' to remove it, left out to keep it.
+  if (body.logo === undefined || body.logo === null) value.logo = db.receipt?.logo ?? '';
+  else {
+    const logo = typeof body.logo === 'string' ? body.logo.trim() : '';
+    if (logo && !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(logo))
+      throw new ApiError(422, 'The logo must be a PNG, JPEG or WebP picture');
+    if (logo.length > 300 * 1024) throw new ApiError(422, 'The logo picture is too large (at most 300 KB)');
+    value.logo = logo;
+  }
+  // layout: rows of fields and the table's columns; left out = kept.
+  if (body.layout === undefined || body.layout === null) value.layout = normalizeLayout(db.receipt?.layout);
+  else if (typeof body.layout !== 'object' || !Array.isArray(body.layout.rows))
+    throw new ApiError(422, 'The bill layout is not valid');
+  else value.layout = normalizeLayout(body.layout);
+  if (!given(body.maxDiscountPercent)) {
+    value.maxDiscountPercent = db.receipt?.maxDiscountPercent ?? RECEIPT_DEFAULTS.maxDiscountPercent;
+  } else {
+    const max = Number(body.maxDiscountPercent);
+    if (!Number.isFinite(max) || max < 0 || max > 100)
+      throw new ApiError(422, 'Highest discount must be between 0 and 100%');
+    value.maxDiscountPercent = round2(max);
+  }
   db.receipt = {
     ...(value as unknown as ReceiptSettings),
     updatedAt: new Date().toISOString(),
@@ -1611,10 +2244,16 @@ route('put', 'settings/receipt', ADMIN_ONLY, ({ db, body, user }) => {
   return db.receipt;
 });
 
-route('get', 'drawer', ADMIN, ({ db }) => {
-  const s = openDrawer(db);
+route('get', 'drawer', ADMIN, ({ db, user }) => {
+  const s = ownShift(db, user) ?? (user.role === 'admin' ? cashShift(db) : undefined);
   return s ? drawerView(db, s) : null;
 });
+route('get', 'drawer/open', ADMIN, ({ db }) =>
+  drawers(db)
+    .filter((s) => s.status === 'open')
+    .sort((a, b) => a.openedAt.localeCompare(b.openedAt))
+    .map((s) => drawerView(db, s)),
+);
 route('get', 'drawer/history', ADMIN, ({ db, query }) => {
   const from = query.get('from');
   const to = query.get('to');
@@ -1627,13 +2266,20 @@ route('get', 'drawer/history', ADMIN, ({ db, query }) => {
 route('post', 'drawer/open', ADMIN, ({ db, body, user }) => {
   if (body.shift !== 'morning' && body.shift !== 'evening')
     throw new ApiError(422, 'Choose the morning or the evening shift');
-  const openingCash = drawerAmount(body.openingCash, 'Opening cash');
-  const cur = openDrawer(db);
-  if (cur) throw new ApiError(409, `${cur.openedBy.name}'s ${SHIFT_NAME[cur.shift]} shift is still open. It must be closed first.`);
+  const counter: Counter = body.counter || 'cash';
+  if (counter !== 'cash' && counter !== 'bill') throw new ApiError(422, 'Choose the cash counter or the bill counter');
+  const openingCash = counter === 'cash' ? drawerAmount(body.openingCash, 'Opening cash') : 0;
+  const own = ownShift(db, user);
+  if (own)
+    throw new ApiError(409, `Your ${SHIFT_NAME[own.shift]} shift (${COUNTER_NAME[counterOfShift(own)]}) is still open. Close it first.`);
+  const cash = counter === 'cash' ? cashShift(db) : undefined;
+  if (cash)
+    throw new ApiError(409, `${describeShift(cash)} is still open. Only one cash counter can be open: start a bill counter instead.`);
   const s: DrawerSession = {
     id: uid('dr'),
     status: 'open',
     shift: body.shift,
+    counter,
     openedAt: new Date().toISOString(),
     openedBy: user,
     openingCash,
@@ -1651,7 +2297,7 @@ route('post', 'drawer/moves', ADMIN, ({ db, body, user }) => {
   if (amount <= 0) throw new ApiError(422, 'Amount must be more than 0');
   const note = String(body.note ?? '').trim();
   if (body.type === 'out' && !note) throw new ApiError(422, 'Say what the cash was taken out for');
-  const s = requireShift(db, user);
+  const s = requireCashShift(db, user);
   const { expectedCash } = drawerSummary(db, s);
   if (body.type === 'out' && amount > expectedCash)
     throw new ApiError(409, `Only Rs ${expectedCash.toFixed(2)} should be in the drawer`);
@@ -1659,20 +2305,131 @@ route('post', 'drawer/moves', ADMIN, ({ db, body, user }) => {
   markProcessed(db, body.clientRequestId, s.id);
   return drawerView(db, s);
 });
+// The pharmacist's own shift; an admin closes the cash counter, or any open
+// shift by id. A bill counter counts no cash.
 route('post', 'drawer/close', ADMIN, ({ db, body, user }) => {
-  const countedCash = drawerAmount(body.countedCash, 'Counted cash');
-  if (!openDrawer(db)) throw new ApiError(409, 'No shift is open');
-  const s = requireShift(db, user);
+  let s: DrawerSession | undefined;
+  if (body.id && user.role === 'admin') {
+    s = drawers(db).find((x) => x.id === body.id && x.status === 'open');
+    if (!s) throw new ApiError(409, 'That shift is not open');
+  } else s = requireShift(db, user);
+  const isCash = counterOfShift(s) === 'cash';
+  const countedCash = isCash ? drawerAmount(body.countedCash, 'Counted cash') : undefined;
   s.closedAt = new Date().toISOString();
   s.summary = drawerSummary(db, s);
   Object.assign(s, {
     status: 'closed',
+    counter: counterOfShift(s),
     closedBy: user,
-    countedCash,
-    difference: round2(countedCash - s.summary.expectedCash),
+    ...(isCash ? { countedCash, difference: round2(countedCash! - s.summary.expectedCash) } : {}),
     note: String(body.note ?? '').trim() || undefined,
   });
   return s;
+});
+
+// --- Bills: made at the bill counter, paid at the cash counter ----------------
+route('get', 'bills', ADMIN, ({ db, query, user }) => {
+  const status = query.get('status') ?? '';
+  if (status && !['pending', 'paid', 'cancelled'].includes(status)) throw new ApiError(422, 'Unknown bill status');
+  const mine = ['1', 'true'].includes(query.get('mine') ?? '');
+  const from = query.get('from');
+  const to = query.get('to') || from;
+  const search = query.get('search') ?? '';
+  return bills(db)
+    .filter(
+      (b) =>
+        (!status || b.status === status) &&
+        (!mine || b.createdBy.id === user.id) &&
+        (!from || (localDay(b.createdAt) >= from && localDay(b.createdAt) <= to!)) &&
+        matches(search, b.billNo, b.patient?.name, b.patient?.phone, b.createdBy.name),
+    )
+    // Pending bills wait in a queue: the oldest comes first.
+    .sort((a, b) => (status === 'pending' ? a.createdAt.localeCompare(b.createdAt) : b.createdAt.localeCompare(a.createdAt)))
+    .slice(0, 200);
+});
+route('get', 'bills/:id', ADMIN, ({ db, params }) => {
+  const b = bills(db).find((x) => x.id === params.id);
+  if (!b) throw new ApiError(404, 'Bill not found');
+  return b;
+});
+route('post', 'bills', ADMIN, ({ db, body, user }) => {
+  const prev = alreadyProcessed(db, body.clientRequestId);
+  if (prev) return bills(db).find((b) => b.id === prev);
+  const shift = requireBillShift(db, user);
+  if (!Array.isArray(body.items) || body.items.length === 0) throw new ApiError(422, 'Add at least one medicine');
+  const merged = new Map<string, { loose: number; boxes: number }>();
+  for (const it of body.items) {
+    const loose = wholeOrZero(it?.quantity, 'Quantity');
+    const boxes = wholeOrZero(it?.boxes, 'Boxes');
+    if (loose + boxes === 0) throw new ApiError(422, 'Quantity must be a whole number greater than 0');
+    const p = merged.get(it.medicineId) ?? { loose: 0, boxes: 0 };
+    merged.set(it.medicineId, { loose: p.loose + loose, boxes: p.boxes + boxes });
+  }
+  const patient = body.patientId ? patientRef(findPatient(db, body.patientId)) : null;
+  let doctor: { id: string; name: string } | null = null;
+  if (body.doctorId) {
+    const d = db.users.find((u) => u.id === body.doctorId && u.role === 'doctor');
+    if (!d) throw new ApiError(404, 'Doctor not found');
+    if (!d.isActive) throw new ApiError(422, `${d.name}'s account is disabled`);
+    doctor = { id: d.id, name: d.name };
+  }
+  const items: Bill['items'] = [];
+  for (const [medicineId, want] of merged) {
+    const m = withStock(findMedicine(db, medicineId));
+    if (want.boxes && !hasPack(m)) throw new ApiError(422, `${m.name} is not sold by the box`);
+    const qty = want.boxes * (m.packSize ?? 0) + want.loose;
+    if (qty > m.availableQty)
+      throw new ApiError(
+        409,
+        m.availableQty === 0
+          ? `${m.name} is out of stock`
+          : `Only ${m.availableQty} unit(s) of ${m.name} available${hasPack(m) ? ` (${packTextOf(m.availableQty, m.packSize!)})` : ''}, ${qty} requested`,
+      );
+    const boxPrice = want.boxes ? boxPriceOf(m)! : undefined;
+    items.push({
+      medicineId,
+      medicineName: m.name,
+      company: m.company,
+      formula: m.formula,
+      strength: m.strength,
+      dosageForm: m.dosageForm,
+      quantity: want.loose,
+      boxes: want.boxes,
+      ...(want.boxes ? { packSize: m.packSize, boxPrice } : {}),
+      unitPrice: m.salePrice,
+      lineTotal: round2(m.salePrice * want.loose + (want.boxes ? want.boxes * boxPrice! : 0)),
+    });
+  }
+  const subTotal = round2(items.reduce((n, l) => n + l.lineTotal, 0));
+  const off = readDiscount(db, { discountPercent: body.discountPercent }, subTotal);
+  db.counters.bill = (db.counters.bill ?? 0) + 1;
+  const bill: Bill = {
+    id: uid('bl'),
+    billNo: `BILL-${pad(db.counters.bill)}`,
+    status: 'pending',
+    createdAt: new Date().toISOString(),
+    createdBy: { id: user.id, name: user.name },
+    shiftId: shift.id,
+    patient,
+    doctor,
+    items,
+    subTotal,
+    ...(off.amount > 0 ? { discount: off.amount, discountPercent: off.percent } : {}),
+    total: round2(subTotal - off.amount),
+  };
+  bills(db).push(bill);
+  markProcessed(db, body.clientRequestId, bill.id);
+  return bill;
+});
+route('post', 'bills/:id/cancel', ADMIN, ({ db, params, user }) => {
+  const b = bills(db).find((x) => x.id === params.id);
+  if (!b) throw new ApiError(404, 'Bill not found');
+  const own = ownShift(db, user);
+  if (b.createdBy.id !== user.id && user.role !== 'admin' && (!own || counterOfShift(own) !== 'cash'))
+    throw new ApiError(403, 'Only the cash counter, an admin or whoever made the bill can cancel it');
+  if (b.status !== 'pending') throw new ApiError(409, `${b.billNo} is already ${b.status}`);
+  Object.assign(b, { status: 'cancelled', cancelledAt: new Date().toISOString(), cancelledBy: { id: user.id, name: user.name } });
+  return b;
 });
 
 // Chart buckets, as on the backend: days up to a month, weeks up to 6 months, then
@@ -1693,7 +2450,36 @@ const dashBuckets = (from: string, to: string) => {
   return { unit, list };
 };
 
-route('get', 'dashboard/summary', ADMIN, ({ db, query }) => {
+// Admin dashboard: medicines vendors rejected on bills sent in the period.
+function rejectedOf(db: DB, inPeriod: (d: string) => boolean): DashboardRejected {
+  const orders = db.purchaseRequests
+    .filter((p) => p.bill?.rejected?.length && inPeriod(p.bill.at))
+    .sort((a, b) => b.bill!.at.localeCompare(a.bill!.at));
+  const items = orders.flatMap((o) =>
+    o.bill!.rejected!.map((r) => ({
+      ...r,
+      company: r.company ?? '',
+      reason: r.reason ?? '',
+      requestId: o.id,
+      requestNo: o.requestNo,
+      vendorId: o.vendor?.id ?? null,
+      vendorName: o.vendor?.name ?? 'Vendor',
+      at: o.bill!.at,
+    })),
+  );
+  const byVendor = new Map<string, DashboardRejected['vendors'][number]>();
+  for (const o of orders) {
+    const key = o.vendor?.id ?? '';
+    const v = byVendor.get(key) ?? { vendorId: key || null, vendorName: o.vendor?.name ?? 'Vendor', items: 0, orders: 0 };
+    v.items += o.bill!.rejected!.length;
+    v.orders += 1;
+    byVendor.set(key, v);
+  }
+  const vendors = [...byVendor.values()].sort((a, b) => b.items - a.items || a.vendorName.localeCompare(b.vendorName));
+  return { total: items.length, vendors, items };
+}
+
+route('get', 'dashboard/summary', ADMIN, ({ db, query, user }) => {
   const YMD = /^\d{4}-\d{2}-\d{2}$/;
   const date = query.get('date');
   let from = query.get('from') || date || today();
@@ -1770,6 +2556,7 @@ route('get', 'dashboard/summary', ADMIN, ({ db, query }) => {
     nearExpiry: nearExpiry.sort((a, b) => a.expiryDate.localeCompare(b.expiryDate)),
     pendingRequests: db.purchaseRequests.filter((p) => p.status === 'pending').length,
     orderedRequests: db.purchaseRequests.filter((p) => ['approved', 'ordered', 'accepted', 'dispatched'].includes(p.status)).length,
+    ...(user.role === 'admin' ? { rejected: rejectedOf(db, inPeriod) } : {}),
     trend,
     trendUnit: chart.unit,
     last7Days: chart.unit === 'day' ? trend.slice(-7) : [],

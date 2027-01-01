@@ -10,7 +10,7 @@ router.use(verifyToken);
  * @swagger
  * /sales:
  *   get:
- *     summary: Sales / invoices by day or date range; optional search, doctorId and paymentMethod (cash, card, easypaisa, jazzcash or bank) (pharmacy staff)
+ *     summary: "Sales / invoices by day or date range; optional search, doctorId, paymentMethod (cash, card, easypaisa, jazzcash or bank) and soldBy (me or a user id). Pharmacists get no costs or profit (pharmacy staff)"
  *     tags: [Sales]
  *     security: [{ x-auth-token: [] }]
  *     parameters:
@@ -20,7 +20,7 @@ router.use(verifyToken);
  *       - { in: query, name: search, schema: { type: string } }
  *       - { in: query, name: doctorId, schema: { type: string } }
  *   post:
- *     summary: Sale. Optional patientId and doctorId (whose prescription it was), paymentMethod (cash by default; card, easypaisa, jazzcash or bank), cashReceived for cash and paymentRef (transaction no.) for the others. Validates stock, deducts it and returns the invoice (pharmacy staff)
+ *     summary: "Sale. Optional patientId and doctorId (whose prescription it was), paymentMethod (cash by default; card, easypaisa, jazzcash or bank), cashReceived for cash and paymentRef (transaction no.) for the others. Each item has medicineId, quantity (loose units) and boxes (whole boxes, at the box price). A bill discount is discountPercent or discount (Rs), at most maxDiscountPercent of the bill (Bill Settings, 10% by default); it is spread over the lines. billId pays a pending bill from the bill counter (it becomes this sale; a bill is paid once). Validates stock, deducts it and returns the invoice. Needs the cash counter: a pharmacist on it, or an admin while it is open (pharmacy staff)"
  *     tags: [Sales]
  *     security: [{ x-auth-token: [] }]
  * /sales/by-medicine:
@@ -46,7 +46,7 @@ router.use(verifyToken);
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
  * /sales/{id}/returns:
  *   post:
- *     summary: Customer return against this invoice. Body has items (medicineId and quantity), an optional reason and clientRequestId. Puts the stock back into the batches sold from and returns the updated invoice (pharmacy staff)
+ *     summary: Customer return against this invoice. Body has items (medicineId, quantity in loose units and boxes for a line sold by the box), an optional reason and clientRequestId. Puts the stock back into the batches sold from and returns the updated invoice (pharmacy staff)
  *     tags: [Sales]
  *     security: [{ x-auth-token: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]

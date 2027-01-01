@@ -7,22 +7,38 @@ import EmptyState from '../../components/EmptyState';
 import SelectMenu from '../../components/SelectMenu';
 import SuggestInput from '../../components/SuggestInput';
 import Loader from '../../common/Loader';
+import UnitToggle, { type QtyUnit } from '../../components/UnitToggle';
+import { formatMoney, hasBox, packText } from '../../utils/common';
 import { DOSAGE_FORMS } from '../../constants';
 import { getMedicines } from '../../services/medicines';
-import { createVendorOrder } from '../../services/purchaseRequests';
-import { getUsers } from '../../services/users';
-import type { DosageForm, ManagedUser, Medicine } from '../../types';
+import { createSplitRequests } from '../../services/purchaseRequests';
+import { getVendorOptions } from '../../services/vendors';
+import { MoveVendorMenu, VendorSections, choiceFor, groupByVendor, priceOf, priceText } from '../../components/VendorPicker';
+import type { DosageForm, Medicine, VendorOptions } from '../../types';
 
 // Admin: an order made by hand, sent straight to a vendor. Medicines are picked
 // from the inventory, and new ones (not in it yet) can be written in; those are
 // added to the inventory, with a sale price, when the order is received.
+// Each medicine goes to its own vendor (its default, else the lowest price,
+// else who supplies its company): one order is sent to each vendor.
 
-type NewMed = { name: string; company: string; formula: string; strength: string; dosageForm: DosageForm | '' };
+// packSize: units per box of a new medicine ('' = sold in units only).
+type NewMed = { name: string; company: string; formula: string; strength: string; dosageForm: DosageForm | ''; packSize: string };
+// unit: ordered in units or in whole boxes (a medicine with a box size).
+// vendorId: undefined until the suggestion arrives; '' = none found yet.
 type Line =
-  | { key: string; kind: 'stock'; medicine: Medicine; qty: string }
-  | { key: string; kind: 'new'; med: NewMed; qty: string };
+  | { key: string; kind: 'stock'; medicine: Medicine; qty: string; unit: QtyUnit; vendorId?: string }
+  | { key: string; kind: 'new'; med: NewMed; qty: string; unit: QtyUnit; vendorId?: string };
+const lineRef = (l: Line) => (l.kind === 'stock' ? { medicineId: l.medicine.id, company: l.medicine.company } : { company: l.med.company });
 
-const EMPTY_NEW: NewMed = { name: '', company: '', formula: '', strength: '', dosageForm: '' };
+const EMPTY_NEW: NewMed = { name: '', company: '', formula: '', strength: '', dosageForm: '', packSize: '' };
+const newBox = (n: NewMed) => {
+  const v = Number(n.packSize);
+  return n.packSize.trim() !== '' && Number.isInteger(v) && v >= 2 && v <= 10000 ? v : 0;
+};
+// Units per box of a line's medicine (0: none).
+const boxOf = (l: Line) => (l.kind === 'stock' ? (hasBox(l.medicine) ? l.medicine.packSize! : 0) : newBox(l.med));
+const sizeOf = (l: Line) => (l.unit === 'box' && boxOf(l) ? boxOf(l) : 1);
 const qtyBad = (s: string) => !/^\d+$/.test(s.trim()) || Number(s) < 1;
 const keyOf = (name: string, company: string, strength: string) =>
   [name, company, strength].map((s) => s.trim().toLowerCase()).join('|');
@@ -33,8 +49,7 @@ const suggestQty = (m: Medicine) => String(Math.max(10, m.minStock * 2 - m.avail
 const NewVendorOrder = () => {
   const navigate = useNavigate();
   const [meds, setMeds] = useState<Medicine[] | null>(null);
-  const [vendors, setVendors] = useState<ManagedUser[] | null>(null);
-  const [vendorId, setVendorId] = useState('');
+  const [opts, setOpts] = useState<VendorOptions | null>(null);
   const [lines, setLines] = useState<Line[]>([]);
   const [search, setSearch] = useState('');
   const [active, setActive] = useState(0);
@@ -52,12 +67,31 @@ const NewVendorOrder = () => {
       }
       setMeds(res.data);
     });
-    getUsers({ role: 'vendor' }).then((res) => {
-      const list = res.success ? res.data.filter((u) => u.isActive) : [];
-      setVendors(list);
-      if (list.length === 1) setVendorId(list[0].id);
-    });
   }, []);
+
+  // Each line's vendors and the suggested one; asked again when lines change.
+  const idsKey = [...new Set(lines.flatMap((l) => (l.kind === 'stock' ? [l.medicine.id] : [])))].sort().join(',');
+  const coKey = [...new Set(lines.flatMap((l) => (l.kind === 'new' ? [l.med.company] : [])))].sort().join(',');
+  useEffect(() => {
+    getVendorOptions(idsKey ? idsKey.split(',') : [], coKey ? coKey.split(',') : []).then((res) => {
+      if (!res.success) {
+        toast.error(res.message);
+        return;
+      }
+      setOpts(res.data);
+      setLines((ls) => ls.map((l) => (l.vendorId === undefined ? { ...l, vendorId: choiceFor(res.data, lineRef(l))?.chosen.vendorId ?? '' } : l)));
+    });
+  }, [idsKey, coKey]);
+  // A line added for a medicine or company already asked about.
+  useEffect(() => {
+    if (!opts || !lines.some((l) => l.vendorId === undefined && choiceFor(opts, lineRef(l)))) return;
+    setLines((ls) =>
+      ls.map((l) => {
+        const c = l.vendorId === undefined ? choiceFor(opts, lineRef(l)) : null;
+        return c ? { ...l, vendorId: c.chosen.vendorId ?? '' } : l;
+      }),
+    );
+  }, [opts, lines]);
 
   const picked = useMemo(() => new Set(lines.flatMap((l) => (l.kind === 'stock' ? [l.medicine.id] : []))), [lines]);
   const matches = useMemo(() => {
@@ -71,8 +105,11 @@ const NewVendorOrder = () => {
   const companies = useMemo(() => [...new Set((meds ?? []).map((m) => m.company))].sort(), [meds]);
   const formulas = useMemo(() => [...new Set((meds ?? []).map((m) => m.formula))].sort(), [meds]);
 
+  // A medicine with a box size is ordered by the box at first.
   const addStock = (m: Medicine) => {
-    setLines((ls) => [...ls, { key: m.id, kind: 'stock', medicine: m, qty: suggestQty(m) }]);
+    const box = hasBox(m) ? m.packSize! : 0;
+    const qty = box ? String(Math.max(1, Math.ceil(Number(suggestQty(m)) / box))) : suggestQty(m);
+    setLines((ls) => [...ls, { key: m.id, kind: 'stock', medicine: m, qty, unit: box ? 'box' : 'unit' }]);
     setSearch('');
     setActive(0);
     searchRef.current?.focus();
@@ -81,6 +118,7 @@ const NewVendorOrder = () => {
   // A new medicine must not already be in the inventory or on this order.
   const newProblem = (n: NewMed) => {
     if (!n.name.trim() || !n.company.trim() || !n.formula.trim()) return 'Name, company and formula are needed';
+    if (n.packSize.trim() !== '' && !newBox(n)) return 'Units per box: a whole number from 2 to 10000, or empty';
     const k = keyOf(n.name, n.company, n.strength);
     const inStock = meds?.find((m) => keyOf(m.name, m.company, m.strength ?? '') === k);
     if (inStock) return `${label(inStock)} by ${inStock.company} is already in the inventory: search for it above`;
@@ -91,28 +129,49 @@ const NewVendorOrder = () => {
   const addNew = () => {
     if (!adding || newProblem(adding)) return;
     const med = { ...adding, name: adding.name.trim(), company: adding.company.trim(), formula: adding.formula.trim(), strength: adding.strength.trim() };
-    setLines((ls) => [...ls, { key: `new-${crypto.randomUUID()}`, kind: 'new', med, qty: '10' }]);
+    const box = newBox(med);
+    setLines((ls) => [...ls, { key: `new-${crypto.randomUUID()}`, kind: 'new', med, qty: box ? '1' : '10', unit: box ? 'box' : 'unit' }]);
     setAdding(null);
   };
 
   const setQty = (key: string, qty: string) => setLines((ls) => ls.map((l) => (l.key === key ? { ...l, qty } : l)));
+  const setUnit = (key: string, unit: QtyUnit) => setLines((ls) => ls.map((l) => (l.key === key ? { ...l, unit } : l)));
   const remove = (key: string) => setLines((ls) => ls.filter((l) => l.key !== key));
   const anyBad = lines.some((l) => qtyBad(l.qty));
-  const units = lines.reduce((n, l) => n + (qtyBad(l.qty) ? 0 : Number(l.qty)), 0);
-  const vendor = vendors?.find((v) => v.id === vendorId);
+  const units = lines.reduce((n, l) => n + (qtyBad(l.qty) ? 0 : Number(l.qty) * sizeOf(l)), 0);
+  const noVendor = lines.some((l) => !l.vendorId);
+  const vendors = opts?.vendors ?? [];
+  const setVendor = (key: string, vendorId: string) => setLines((ls) => ls.map((l) => (l.key === key ? { ...l, vendorId } : l)));
+  const groups = groupByVendor(
+    lines.map((l) => {
+      const p = priceOf(choiceFor(opts, lineRef(l)), l.vendorId ?? '');
+      return { vendorId: l.vendorId ?? '', estimate: p == null || qtyBad(l.qty) ? null : p * sizeOf(l) * Number(l.qty) };
+    }),
+    vendors,
+  );
+  const estimateOf = (l: Line) => {
+    const p = priceOf(choiceFor(opts, lineRef(l)), l.vendorId ?? '');
+    return p == null || qtyBad(l.qty) ? null : p * sizeOf(l) * Number(l.qty);
+  };
+  const total = lines.reduce((t, l) => t + (estimateOf(l) ?? 0), 0);
+  const canSend = !saving && !anyBad && !noVendor && lines.length > 0;
 
   const send = async () => {
-    if (saving || anyBad || !vendorId || lines.length === 0) return;
+    if (!canSend) return;
     setSaving(true);
-    const res = await createVendorOrder({
-      vendorId,
+    const res = await createSplitRequests({
       note: note.trim(),
       clientRequestId: requestId.current,
-      items: lines.map((l) =>
-        l.kind === 'stock'
-          ? { medicineId: l.medicine.id, quantity: Number(l.qty) }
-          : { newMedicine: { ...l.med, dosageForm: l.med.dosageForm || undefined }, quantity: Number(l.qty) },
-      ),
+      items: lines.map((l) => ({
+        ...(l.kind === 'stock'
+          ? { medicineId: l.medicine.id, quantity: Number(l.qty), unit: sizeOf(l) > 1 ? ('box' as const) : ('unit' as const) }
+          : {
+              newMedicine: { ...l.med, dosageForm: l.med.dosageForm || undefined, packSize: newBox(l.med) || undefined },
+              quantity: Number(l.qty),
+              unit: sizeOf(l) > 1 ? ('box' as const) : ('unit' as const),
+            }),
+        vendorId: l.vendorId,
+      })),
     });
     setSaving(false);
     if (!res.success) {
@@ -120,10 +179,10 @@ const NewVendorOrder = () => {
       return;
     }
     toast.success(res.message ?? 'Sent');
-    navigate(`/purchase-requests/${res.data.id}`, { replace: true });
+    navigate(res.data.length === 1 ? `/purchase-requests/${res.data[0].id}` : '/purchase-requests', { replace: true });
   };
 
-  if (!meds || !vendors) return <Loader fullScreen={false} />;
+  if (!meds) return <Loader fullScreen={false} />;
 
   const setNew = (k: keyof NewMed, v: string) => setAdding((a) => (a ? { ...a, [k]: v } : a));
   const problem = adding ? newProblem(adding) : '';
@@ -133,11 +192,17 @@ const NewVendorOrder = () => {
       <Breadcrumb
         back={{ to: '/purchase-requests', label: 'Purchase Requests' }}
         pageName="New vendor order"
-        subtitle="Pick medicines from the inventory or add new ones, then send the order straight to a vendor"
+        subtitle="Pick medicines; each goes to its default or cheapest vendor (change it if you like), one order per vendor"
         actions={
-          <button className="btn-primary" onClick={send} disabled={saving || anyBad || !vendorId || lines.length === 0}>
+          <button className="btn-primary" onClick={send} disabled={!canSend}>
             <PaperAirplaneIcon className="h-4 w-4" />
-            {saving ? 'Sending…' : vendor ? `Send to ${vendor.name}` : 'Send to vendor'}
+            {saving
+              ? 'Sending…'
+              : groups.length > 1
+                ? `Send ${groups.length} orders`
+                : groups[0]?.vendorId
+                  ? `Send to ${groups[0].name}`
+                  : 'Send to vendor'}
           </button>
         }
       />
@@ -250,6 +315,18 @@ const NewVendorOrder = () => {
                     options={[{ value: '' as DosageForm | '', label: 'Not set' }, ...DOSAGE_FORMS.map((d) => ({ value: d, label: d }))]}
                   />
                 </div>
+                <div>
+                  <label className="label">Units per box</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={2}
+                    step={1}
+                    placeholder="Empty: units only"
+                    value={adding.packSize}
+                    onChange={(e) => setNew('packSize', e.target.value)}
+                  />
+                </div>
               </div>
               <div className="mt-3 flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
@@ -270,57 +347,102 @@ const NewVendorOrder = () => {
 
           {lines.length === 0 ? (
             <EmptyState text="Search above to add medicines to the order" />
+          ) : !opts || lines.some((l) => l.vendorId === undefined) ? (
+            <p className="m-4 rounded-md bg-gray-2 px-4 py-6 text-center text-sm text-body dark:bg-meta-4">Finding the vendor for each medicine…</p>
           ) : (
-            <div className="p-2">
-              <table className="table-simple">
-                <thead>
+            <div className="p-4">
+              <VendorSections
+                lines={lines}
+                vendors={vendors}
+                vendorOf={(l) => l.vendorId ?? ''}
+                estimateOf={estimateOf}
+                cols={
+                  <colgroup>
+                    <col />
+                    <col className="w-20" />
+                    <col className="w-[200px]" />
+                    <col className="w-32" />
+                    <col className="w-24" />
+                  </colgroup>
+                }
+                head={
                   <tr>
                     <th>Medicine</th>
-                    <th>Formula</th>
                     <th className="text-right">In stock</th>
-                    <th className="w-32">Quantity</th>
-                    <th className="w-10" />
+                    <th>Quantity</th>
+                    <th className="text-right">Amount</th>
+                    <th />
                   </tr>
-                </thead>
-                <tbody>
-                  {lines.map((l) => {
-                    const m = l.kind === 'stock' ? l.medicine : null;
-                    return (
-                      <tr key={l.key}>
-                        <td>
-                          <span className="font-medium text-black dark:text-white">
-                            {m ? `${label(m)} ${m.dosageForm ?? ''}` : `${label(l.kind === 'new' ? l.med : { name: '' })} ${l.kind === 'new' ? l.med.dosageForm : ''}`}
-                          </span>
-                          <span className="block text-xs text-body">
-                            {m ? m.company : l.kind === 'new' ? l.med.company : ''}
-                            {!m && <span className="badge ml-2 bg-meta-5/15 text-meta-5">New medicine</span>}
-                          </span>
-                        </td>
-                        <td className="text-body">{m ? m.formula : l.kind === 'new' ? l.med.formula : ''}</td>
-                        <td className={`text-right ${m?.isLowStock ? 'text-danger' : ''}`}>{m ? m.availableQty : '—'}</td>
-                        <td>
+                }
+                row={(l) => {
+                  const m = l.kind === 'stock' ? l.medicine : null;
+                  const name = m ? m.name : l.kind === 'new' ? l.med.name : '';
+                  const price = priceOf(choiceFor(opts, lineRef(l)), l.vendorId ?? '');
+                  const est = estimateOf(l);
+                  return (
+                    <tr key={l.key}>
+                      <td>
+                        <span className="block truncate font-medium text-black dark:text-white">
+                          {m ? `${label(m)} ${m.dosageForm ?? ''}` : `${label(l.kind === 'new' ? l.med : { name: '' })} ${l.kind === 'new' ? l.med.dosageForm : ''}`}
+                        </span>
+                        <span className="block truncate text-xs text-body">
+                          {m ? `${m.company} · ${m.formula}` : l.kind === 'new' ? `${l.med.company} · ${l.med.formula}` : ''}
+                          {!m && <span className="badge ml-2 bg-meta-5/15 text-meta-5">New medicine</span>}
+                        </span>
+                      </td>
+                      <td className={`text-right ${m?.isLowStock ? 'text-danger' : ''}`}>
+                        {m ? m.availableQty : '—'}
+                        {m && hasBox(m) && m.availableQty >= m.packSize! && (
+                          <span className="block text-xs text-body">{packText(m.availableQty, m.packSize)}</span>
+                        )}
+                      </td>
+                      <td>
+                        <div className="flex items-center gap-2">
                           <input
                             type="number"
                             min={1}
                             step={1}
-                            className={`input py-1.5 ${qtyBad(l.qty) ? 'input-error' : ''}`}
+                            className={`input min-w-0 py-1.5 ${qtyBad(l.qty) ? 'input-error' : ''}`}
                             value={l.qty}
-                            aria-label={`Quantity of ${m ? m.name : l.kind === 'new' ? l.med.name : ''}`}
+                            aria-label={`Quantity of ${name}`}
                             onChange={(e) => setQty(l.key, e.target.value)}
                           />
-                        </td>
-                        <td>
-                          <button className="text-body hover:text-danger" aria-label="Remove" onClick={() => remove(l.key)}>
+                          {boxOf(l) ? (
+                            <UnitToggle size="sm" value={l.unit} onChange={(u) => setUnit(l.key, u)} packSize={boxOf(l)} label={name} />
+                          ) : (
+                            <span className="w-[86px] shrink-0 text-xs text-body">units</span>
+                          )}
+                        </div>
+                        {sizeOf(l) > 1 && !qtyBad(l.qty) && (
+                          <span className="mt-0.5 block text-xs text-body">= {Number(l.qty) * sizeOf(l)} units</span>
+                        )}
+                      </td>
+                      <td className="text-right">
+                        <span className="block font-medium text-black dark:text-white">{est == null ? '—' : formatMoney(est)}</span>
+                        <span className="block text-xs text-body">{price == null ? 'no price' : priceText(price, sizeOf(l))}</span>
+                      </td>
+                      <td>
+                        <div className="flex items-center justify-end gap-2">
+                          <MoveVendorMenu
+                            value={l.vendorId ?? ''}
+                            onChange={(v) => setVendor(l.key, v)}
+                            choice={choiceFor(opts, lineRef(l))}
+                            vendors={vendors}
+                            size={sizeOf(l)}
+                            label={name}
+                          />
+                          <button className="p-1 text-body hover:text-danger" aria-label="Remove" onClick={() => remove(l.key)}>
                             <TrashIcon className="h-4 w-4" />
                           </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-              <p className="px-2 py-3 text-right text-sm text-body">
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                }}
+              />
+              <p className="pt-3 text-right text-sm text-body">
                 {lines.length} medicine(s) · <span className="font-semibold text-black dark:text-white">{units} units</span>
+                {total > 0 && <> · about <span className="font-semibold text-black dark:text-white">{formatMoney(total)}</span></>}
               </p>
             </div>
           )}
@@ -328,25 +450,35 @@ const NewVendorOrder = () => {
 
         <div className="flex flex-col gap-6">
           <div className="card p-5">
-            <h3 className="card-title mb-3">Vendor</h3>
-            {vendors.length === 0 ? (
+            <h3 className="card-title mb-3">Vendors</h3>
+            {opts && vendors.length === 0 ? (
               <p className="rounded-md bg-warning/10 px-4 py-3 text-sm text-[#B45309]">
-                No vendor accounts yet. Add one in User Management with the role “Vendor”.
+                No vendor accounts yet. Add one under Vendors.
+              </p>
+            ) : lines.length === 0 ? (
+              <p className="text-sm text-body">
+                Each medicine goes to its default vendor, else the one with the lowest price, else a vendor who supplies its
+                company. Set prices and defaults under Vendor Medicines.
               </p>
             ) : (
-              <div className="flex flex-col gap-2">
-                {vendors.map((v) => (
-                  <label
-                    key={v.id}
-                    className={`flex cursor-pointer items-center gap-3 rounded-lg border p-3 ${vendorId === v.id ? 'border-primary bg-primary-light/40' : 'border-stroke dark:border-strokedark'}`}
-                  >
-                    <input type="radio" name="vendor" className="accent-primary" checked={vendorId === v.id} onChange={() => setVendorId(v.id)} />
-                    <span>
-                      <span className="block font-medium text-black dark:text-white">{v.name}</span>
-                      <span className="block text-xs text-body">{v.email}</span>
-                    </span>
-                  </label>
-                ))}
+              <div className="flex flex-col gap-3">
+                <p className="text-sm text-body">
+                  {groups.filter((g) => g.vendorId).length === 1 ? '1 order' : `${groups.filter((g) => g.vendorId).length} orders, one per vendor`}. Each medicine
+                  went to its default vendor, else the lowest price.
+                </p>
+                {noVendor && <p className="text-xs text-danger">Choose a vendor for every medicine.</p>}
+                {vendors.length > 1 && (
+                  <div>
+                    <label className="label">Send everything to one vendor</label>
+                    <SelectMenu
+                      aria-label="Send everything to one vendor"
+                      value=""
+                      onChange={(v) => v && setLines((ls) => ls.map((l) => ({ ...l, vendorId: v })))}
+                      placeholder="Keep each medicine's vendor"
+                      options={vendors.map((v) => ({ value: v.id, label: v.name }))}
+                    />
+                  </div>
+                )}
               </div>
             )}
           </div>

@@ -7,6 +7,45 @@ const { invalid, ok, wrapAll } = require("../../helpers/http");
 const { dayRange, daysUntil, isExpired, localDay, today } = require("../../helpers/dates");
 const { round2, withStock } = require("../../helpers/stock");
 const { str } = require("../../helpers/validate");
+const { USER_ROLE } = require("../../constants");
+
+/**
+ * Medicines vendors rejected on the bills they sent in the period, newest
+ * first, and how many each vendor rejected (most first). Admin only.
+ */
+async function rejectedOf(periodStart, periodEnd) {
+  const orders = await PurchaseRequest.find(
+    { ...PurchaseRequest.CURRENT, "bill.rejected.0": { $exists: true }, "bill.at": { $gte: periodStart, $lte: periodEnd } },
+    { requestNo: 1, vendor: 1, "bill.rejected": 1, "bill.at": 1 },
+  )
+    .sort({ "bill.at": -1 })
+    .lean();
+  const items = orders.flatMap((o) =>
+    o.bill.rejected.map((r) => ({
+      requestId: o._id.toString(),
+      requestNo: o.requestNo,
+      vendorId: o.vendor?._id?.toString() ?? null,
+      vendorName: o.vendor?.name ?? "Vendor",
+      medicineId: r.medicineId?.toString() ?? null,
+      medicineName: r.medicineName,
+      company: r.company ?? "",
+      quantity: r.quantity,
+      ...(r.packSize > 1 ? { packSize: r.packSize } : {}),
+      reason: r.reason ?? "",
+      at: o.bill.at,
+    })),
+  );
+  const byVendor = new Map();
+  for (const o of orders) {
+    const key = o.vendor?._id?.toString() ?? "";
+    const v = byVendor.get(key) ?? { vendorId: key || null, vendorName: o.vendor?.name ?? "Vendor", items: 0, orders: 0 };
+    v.items += o.bill.rejected.length;
+    v.orders += 1;
+    byVendor.set(key, v);
+  }
+  const vendors = [...byVendor.values()].sort((a, b) => b.items - a.items || a.vendorName.localeCompare(b.vendorName));
+  return { total: items.length, vendors, items };
+}
 
 const YMD = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_DAYS = 731; // two years
@@ -54,6 +93,7 @@ exports.summary = async (req, res) => {
     PurchaseRequest.countDocuments({ ...PurchaseRequest.CURRENT, status: { $in: ["approved", "ordered", "accepted", "dispatched"] } }),
     Sale.find({ "returns.at": { $gte: rangeStart, $lte: periodEnd } }, { returns: 1 }).lean(),
   ]);
+  const rejected = req.user.role === USER_ROLE.ADMIN ? await rejectedOf(periodStart, periodEnd) : undefined;
   // Refunds are counted on the day they were given, whatever day the sale was.
   const refunds = returnedSales
     .flatMap((s) => s.returns)
@@ -125,6 +165,8 @@ exports.summary = async (req, res) => {
     expired: expired.sort((a, b) => a.expiryDate.localeCompare(b.expiryDate)),
     nearExpiry: nearExpiry.sort((a, b) => a.expiryDate.localeCompare(b.expiryDate)),
     orderedRequests, // ordered, waiting for delivery
+    // Admin only: medicines vendors rejected on their bills in the period.
+    ...(rejected ? { rejected } : {}),
     pendingRequests,
     trend,
     trendUnit: chart.unit,

@@ -21,6 +21,17 @@ router.use(allowRoles("admin"));
 
 /**
  * @swagger
+ * /users/vendors:
+ *   get:
+ *     summary: "Vendor accounts with their orders: count, open, received, billed and unpaid amounts (admin)"
+ *     tags: [Users]
+ *     security: [{ x-auth-token: [] }]
+ *     parameters:
+ *       - { in: query, name: search, schema: { type: string } }
+ */
+
+/**
+ * @swagger
  * /users:
  *   get:
  *     summary: List user accounts (admin)
@@ -42,11 +53,12 @@ router.use(allowRoles("admin"));
  *             properties:
  *               name: { type: string }
  *               email: { type: string }
- *               role: { type: string, enum: [admin, pharmacist, doctor] }
+ *               role: { type: string, enum: [admin, pharmacist, doctor, vendor] }
  *               password: { type: string, minLength: 6 }
+ *               companies: { type: array, items: { type: string }, description: "Vendor only: the companies it supplies" }
  * /users/{id}:
  *   put:
- *     summary: Edit name, email, role or enable/disable an account (admin). Changing role or disabling signs the user out.
+ *     summary: Edit the name or enable/disable an account (admin). The email and role cannot be changed (422). Disabling signs the user out.
  *     tags: [Users]
  *     security: [{ x-auth-token: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
@@ -58,6 +70,7 @@ router.use(allowRoles("admin"));
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
  */
 router.get("/", userController.list);
+router.get("/vendors", userController.vendors);
 router.post("/", userController.create);
 router.put("/:id", userController.update);
 router.put("/:id/password", userController.resetPassword);

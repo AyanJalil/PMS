@@ -1,9 +1,11 @@
 const bcrypt = require("bcrypt");
 const User = require("../../models/User");
 const Session = require("../../models/Session");
+const PurchaseRequest = require("../../models/PurchaseRequest");
 const { USER_ROLE } = require("../../constants");
 const { conflict, invalid, notFound, ok, wrapAll } = require("../../helpers/http");
 const { objectId, required, searchRegex, str } = require("../../helpers/validate");
+const { readCompanies } = require("../../helpers/companies");
 
 const ROLES = Object.values(USER_ROLE);
 const MIN_PASSWORD = 6;
@@ -17,6 +19,7 @@ const view = (u) => ({
   isActive: u.isActive,
   lastLoginAt: u.lastLoginAt ?? null,
   createdBy: u.createdBy ?? null,
+  ...(u.role === USER_ROLE.VENDOR ? { companies: u.companies ?? [] } : {}),
   createdAt: u.createdAt,
   updatedAt: u.updatedAt,
 });
@@ -63,12 +66,63 @@ exports.doctors = async (req, res) => {
   return ok(res, docs.map((u) => ({ id: u._id.toString(), name: u.name, email: u.email, role: u.role })));
 };
 
+// The admin's vendor list: every vendor account with what has been ordered
+// from them. Cancelled orders are left out of the counts.
+const OPEN = ["ordered", "accepted", "dispatched"];
+exports.vendors = async (req, res) => {
+  const rx = searchRegex(req.query.search);
+  const query = { role: USER_ROLE.VENDOR };
+  if (rx) query.$or = [{ name: rx }, { email: rx }];
+  const vendors = await User.find(query).sort({ name: 1 }).lean();
+  const stats = await PurchaseRequest.aggregate([
+    { $match: { "vendor._id": { $in: vendors.map((v) => v._id) }, status: { $ne: "cancelled" } } },
+    {
+      $group: {
+        _id: "$vendor._id",
+        orders: { $sum: 1 },
+        open: { $sum: { $cond: [{ $in: ["$status", OPEN] }, 1, 0] } },
+        received: { $sum: { $cond: [{ $eq: ["$status", "received"] }, 1, 0] } },
+        billed: { $sum: { $cond: [{ $eq: ["$status", "received"] }, { $ifNull: ["$bill.total", 0] }, 0] } },
+        unpaid: {
+          $sum: {
+            $cond: [
+              { $and: [{ $eq: ["$status", "received"] }, { $ne: ["$payment.status", "paid"] }] },
+              { $ifNull: ["$bill.total", 0] },
+              0,
+            ],
+          },
+        },
+        lastOrderAt: { $max: "$createdAt" },
+      },
+    },
+  ]);
+  const byId = new Map(stats.map((s) => [s._id.toString(), s]));
+  const round2 = (n) => Math.round(n * 100) / 100;
+  return ok(
+    res,
+    vendors.map((v) => {
+      const s = byId.get(v._id.toString());
+      return {
+        ...view(v),
+        orders: s?.orders ?? 0,
+        open: s?.open ?? 0,
+        received: s?.received ?? 0,
+        billed: round2(s?.billed ?? 0),
+        unpaid: round2(s?.unpaid ?? 0),
+        lastOrderAt: s?.lastOrderAt ?? null,
+      };
+    }),
+  );
+};
+
 exports.create = async (req, res) => {
   const fields = {
     name: required(req.body.name, "Name"),
     email: readEmail(req.body.email),
     role: readRole(req.body.role),
   };
+  // A vendor can be given its companies right away (POST /users { companies: [...] }).
+  if (fields.role === USER_ROLE.VENDOR && req.body.companies !== undefined) fields.companies = readCompanies(req.body.companies);
   const password = readPassword(req.body.password);
   await ensureEmailFree(fields.email);
   try {
@@ -90,18 +144,20 @@ exports.update = async (req, res) => {
   if (!user) notFound("User");
   const isSelf = user._id.toString() === req.user.id;
 
+  // The email (the sign-in) and the role are set when the account is added:
+  // they cannot be changed. Sending the same values back is fine.
+  if (req.body.email !== undefined && readEmail(req.body.email) !== user.email) invalid("The email cannot be changed");
+  if (req.body.role !== undefined && readRole(req.body.role) !== user.role) invalid("The role cannot be changed");
   const fields = {
     name: required(req.body.name, "Name"),
-    email: readEmail(req.body.email),
-    role: req.body.role === undefined ? user.role : readRole(req.body.role),
+    email: user.email,
+    role: user.role,
     isActive: req.body.isActive === undefined ? user.isActive : req.body.isActive === true,
   };
   // An admin cannot lock themselves out, so there is always an active admin.
-  if (isSelf && fields.role !== user.role) invalid("You cannot change your own role");
   if (isSelf && !fields.isActive) invalid("You cannot disable your own account");
-  await ensureEmailFree(fields.email, user._id);
 
-  const accessChanged = fields.role !== user.role || (user.isActive && !fields.isActive);
+  const accessChanged = user.isActive && !fields.isActive;
   user.set(fields);
   await user.save();
   if (accessChanged) await endSessions(user._id);

@@ -1,4 +1,6 @@
+import { DEFAULT_BILL_LAYOUT } from '../utils/billLayout';
 import type {
+  Counter,
   DosageForm,
   PurchaseRequestStatus,
   Shift,
@@ -15,6 +17,13 @@ export const SHIFT: Record<Shift, { label: string; className: string }> = {
   morning: { label: 'Morning shift', className: 'bg-warning/15 text-[#B45309]' },
   evening: { label: 'Evening shift', className: 'bg-[#4F46E5]/15 text-[#4F46E5]' },
 };
+
+export const COUNTER: Record<Counter, { label: string; short: string; className: string }> = {
+  cash: { label: 'Cash counter', short: 'Cash', className: 'bg-success/15 text-success' },
+  bill: { label: 'Bill counter', short: 'Bill', className: 'bg-primary/10 text-primary' },
+};
+// Shifts from before counters have none: they were cash counters.
+export const counterOf = (s?: { counter?: Counter } | null): Counter => s?.counter ?? 'cash';
 
 export const ROLE: Record<UserRole, { label: string; description: string; className: string }> = {
   admin: {
@@ -90,6 +99,9 @@ export const RECEIPT_DEFAULTS: ReceiptSettings = {
   footer: 'Thank you! Get well soon.',
   footerNote: 'Please keep this receipt for returns.',
   showBatch: true,
+  logo: '',
+  layout: DEFAULT_BILL_LAYOUT,
+  maxDiscountPercent: 10,
 };
 
 // How a customer can pay. key: the hotkey in the POS payment box.

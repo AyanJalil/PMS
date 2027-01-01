@@ -27,7 +27,7 @@ const STAFF = allowRoles("admin");
  *       - { in: query, name: payment, schema: { type: string, enum: [pending, paid] } }
  *       - { in: query, name: search, schema: { type: string } }
  *   post:
- *     summary: Create a purchase request from a doctor's sales (doctorId, from, to), or, without doctorId, an order by hand sent straight to a vendor (vendorId; an item may be newMedicine with name, company, formula, strength, dosageForm and quantity, added to the inventory when received). Admin; a doctor can create one only in their own name
+ *     summary: Create a purchase request from a doctor's sales (doctorId, from, to), or, without doctorId, an order by hand sent straight to a vendor (vendorId; an item may be newMedicine with name, company, formula, strength, dosageForm, packSize and quantity, added to the inventory when received). An item with unit box is ordered in boxes of the medicine's pack size. Admin; a doctor can create one only in their own name
  *     tags: [Purchase requests]
  *     security: [{ x-auth-token: [] }]
  *     requestBody:
@@ -40,7 +40,7 @@ const STAFF = allowRoles("admin");
  *               doctorId: { type: string }
  *               from: { type: string, example: "2026-11-01" }
  *               to: { type: string, example: "2026-11-30" }
- *               items: { type: array, items: { type: object, properties: { medicineId: { type: string }, quantity: { type: integer }, soldQty: { type: integer } } } }
+ *               items: { type: array, items: { type: object, properties: { medicineId: { type: string }, quantity: { type: integer }, unit: { type: string, enum: [unit, box] }, soldQty: { type: integer } } } }
  *               note: { type: string }
  *               clientRequestId: { type: string }
  * /purchase-requests/{id}:
@@ -51,7 +51,7 @@ const STAFF = allowRoles("admin");
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
  * /purchase-requests/{id}/status:
  *   put:
- *     summary: Vendor order pending -> ordered (vendorId, admin) -> accepted (vendor) -> dispatched (vendor; bill [{ medicineId, unitPrice }]) -> received (admin; paid true or the payment stays pending; the bill prices become the purchase cost, prices [{ medicineId, salePrice }] and updateStock optional; stock [{ medicineId, expiryDate, batchNo optional, quantity optional }] for every bill line puts it into the inventory), or cancelled. Doctor request pending -> approved -> received, or cancelled (admin only)
+ *     summary: Vendor order pending -> ordered (vendorId, admin) -> accepted (vendor) -> dispatched (vendor; bill [{ medicineId, unitPrice }], unitPrice per box on a line ordered by the box, or [{ medicineId, rejected true, reason optional }] for a medicine they cannot supply, at least one kept) -> received (admin; paid true or the payment stays pending; the bill prices become the purchase cost, per unit, prices [{ medicineId, salePrice, packPrice }] and updateStock optional; stock [{ medicineId, expiryDate, batchNo optional, quantity optional, in boxes on a box line }] for every bill line puts it into the inventory), or cancelled. Doctor request pending -> approved -> received, or cancelled (admin only)
  *     tags: [Purchase requests]
  *     security: [{ x-auth-token: [] }]
  *     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
@@ -72,6 +72,15 @@ router.get("/doctors", STAFF, purchaseRequestController.doctors);
 router.get("/", allowRoles("admin", "doctor", "vendor"), purchaseRequestController.list);
 // Doctors may request too, only in their own name.
 router.post("/", allowRoles("admin", "doctor"), purchaseRequestController.create);
+/**
+ * @swagger
+ * /purchase-requests/split:
+ *   post:
+ *     summary: "One request per vendor: each line has its own vendorId (admin). With doctorId: pending requests from the doctor's sales; without: orders sent to each vendor."
+ *     tags: [Purchase Requests]
+ *     security: [{ x-auth-token: [] }]
+ */
+router.post("/split", allowRoles("admin"), purchaseRequestController.createSplit);
 router.get("/:id", allowRoles("admin", "doctor", "vendor"), purchaseRequestController.get);
 // A vendor may only accept, then dispatch, an order sent to them.
 router.put("/:id/status", allowRoles("admin", "vendor"), purchaseRequestController.updateStatus);

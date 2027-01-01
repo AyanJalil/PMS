@@ -3,10 +3,12 @@ import { NavLink, useLocation } from 'react-router-dom';
 import {
   ArrowLeftIcon,
   BeakerIcon,
+  BuildingStorefrontIcon,
   ClipboardDocumentListIcon,
   DocumentTextIcon,
   HomeIcon,
   ShoppingCartIcon,
+  TagIcon,
   ChartBarIcon,
   ClockIcon,
   ReceiptPercentIcon,
@@ -51,12 +53,15 @@ const STAFF_NAV: NavGroup[] = [
     items: [
       { to: '/medicines', label: 'Medicine Inventory', icon: BeakerIcon },
       { to: '/purchase-requests', label: 'Purchase Requests', icon: TruckIcon },
+      { to: '/vendors', label: 'Vendors', icon: BuildingStorefrontIcon },
+      { to: '/vendor-medicines', label: 'Vendor Medicines', icon: TagIcon },
     ],
   },
 ];
 
-// Pharmacists work at the counter: no dashboard, sales reports or purchase requests.
-const ADMIN_ONLY_PATHS = ['/', '/sales', '/medicine-sales', '/purchase-requests'];
+// Pharmacists work at the counter: no dashboard, sales reports or purchase
+// requests. They do see their own sales (Sales & Invoices as "My Sales").
+const ADMIN_ONLY_PATHS = ['/', '/medicine-sales', '/purchase-requests', '/vendors', '/vendor-medicines'];
 
 // The admin does not sell at the counter, so POS is left out of the admin's
 // menu (the page is still reachable, e.g. from "New sale" on Sales & Invoices).
@@ -104,7 +109,12 @@ const Sidebar = ({ sidebarOpen, setSidebarOpen, collapsed = false }: SidebarProp
             ...STAFF_NAV.map((g) => ({ ...g, items: g.items.filter((i) => !PHARMACIST_ONLY_PATHS.includes(i.to)) })),
             ...ADMIN_ONLY_NAV,
           ]
-        : STAFF_NAV.map((g) => ({ ...g, items: g.items.filter((i) => !ADMIN_ONLY_PATHS.includes(i.to)) })).filter(
+        : STAFF_NAV.map((g) => ({
+            ...g,
+            items: g.items
+              .filter((i) => !ADMIN_ONLY_PATHS.includes(i.to))
+              .map((i) => (i.to === '/sales' ? { ...i, label: 'My Sales' } : i)),
+          })).filter(
             (g) => g.items.length > 0,
           );
 

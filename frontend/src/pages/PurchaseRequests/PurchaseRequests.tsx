@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import type { TableColumn } from 'react-data-table-component';
-import { ChevronRightIcon, MagnifyingGlassIcon, PlusIcon, TruckIcon, UserIcon } from '@heroicons/react/24/outline';
+import { ChevronRightIcon, MagnifyingGlassIcon, PlusIcon, TagIcon, TruckIcon, UserIcon } from '@heroicons/react/24/outline';
 import Breadcrumb from '../../components/Breadcrumbs/Breadcrumb';
 import EmptyState from '../../components/EmptyState';
 import GlobalTable from '../../components/Tables/GlobalTable';
@@ -12,7 +12,7 @@ import useDebounce from '../../hooks/useDebounce';
 import useStore from '../../store/store';
 import { REQUEST_FLOW, REQUEST_STATUS } from '../../constants';
 import { getPurchaseRequests, getRequestDoctors } from '../../services/purchaseRequests';
-import { formatDate, formatDateTime, formatMoney } from '../../utils/common';
+import { formatDate, formatDateTime, formatMoney, orderUnits } from '../../utils/common';
 import type { DoctorRequestSummary, PurchaseRequest, PurchaseRequestSource, PurchaseRequestStatus } from '../../types';
 
 // '' = all; 'unpaid' = received vendor orders whose bill is not paid yet.
@@ -131,7 +131,7 @@ const PurchaseRequests = () => {
         </span>
       ),
     },
-    { name: 'Units', right: true, selector: (r) => r.items.reduce((n, i) => n + i.quantity, 0) },
+    { name: 'Units', right: true, selector: (r) => r.items.reduce((n, i) => n + orderUnits(i), 0) },
     ...(vendorTab
       ? [
           {
@@ -186,9 +186,14 @@ const PurchaseRequests = () => {
               <PlusIcon className="h-4 w-4" /> New purchase request
             </Link>
           ) : (
-            <Link to="/purchase-requests/new" className="btn-primary">
-              <PlusIcon className="h-4 w-4" /> New vendor order
-            </Link>
+            <span className="flex flex-wrap gap-3">
+              <Link to="/vendor-medicines" className="btn-outline">
+                <TagIcon className="h-4 w-4" /> Vendor medicines
+              </Link>
+              <Link to="/purchase-requests/new" className="btn-primary">
+                <PlusIcon className="h-4 w-4" /> New vendor order
+              </Link>
+            </span>
           )
         }
       />

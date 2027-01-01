@@ -8,12 +8,16 @@ import GlobalTable from '../../components/Tables/GlobalTable';
 import useDebounce from '../../hooks/useDebounce';
 import { getSales } from '../../services/sales';
 import { getDoctors } from '../../services/users';
+import useStore from '../../store/store';
 import { formatDateTime, formatMoney, todayISO } from '../../utils/common';
 import { PAYMENT_METHOD, PAYMENT_METHODS, methodOf } from '../../constants';
 import type { Sale, User } from '../../types';
 
+// Admin: every sale, with cost and profit. Pharmacist: "My Sales", only the
+// sales they made, without costs (the API leaves them out).
 const SalesList = () => {
   const navigate = useNavigate();
+  const mine = useStore((s) => s.userDetails?.role) !== 'admin';
   const [from, setFrom] = useState(todayISO());
   const [to, setTo] = useState(todayISO());
   const [search, setSearch] = useState('');
@@ -30,7 +34,7 @@ const SalesList = () => {
 
   useEffect(() => {
     setLoading(true);
-    getSales({ from, to, search: debounced, doctorId, paymentMethod }).then((res) => {
+    getSales({ from, to, search: debounced, doctorId, paymentMethod, soldBy: mine ? 'me' : undefined }).then((res) => {
       setLoading(false);
       if (!res.success) {
         toast.error(res.message);
@@ -38,7 +42,7 @@ const SalesList = () => {
       }
       setRows(res.data);
     });
-  }, [from, to, debounced, doctorId, paymentMethod]);
+  }, [from, to, debounced, doctorId, paymentMethod, mine]);
 
   // Net of returns: what customers actually paid and kept.
   const total = rows.reduce((s, r) => s + r.grandTotal - (r.returnedTotal ?? 0), 0);
@@ -47,12 +51,21 @@ const SalesList = () => {
   const profit = total - cost;
   const margin = total > 0 ? (profit / total) * 100 : 0;
   const tone = profit < 0 ? 'text-meta-1' : profit === 0 ? 'text-body' : 'text-meta-3';
-  const cards = [
+  const returned = rows.reduce((s, r) => s + (r.returnedTotal ?? 0), 0);
+  const discount = rows.reduce((s, r) => s + (r.discount ?? 0), 0);
+  const cards = mine
+    ? [
+        { label: 'Sales', value: String(rows.length), cls: 'text-black dark:text-white' },
+        { label: 'Sold (after returns)', value: formatMoney(total), cls: 'text-black dark:text-white' },
+        { label: 'Returned', value: formatMoney(returned), cls: returned > 0 ? 'text-danger' : 'text-black dark:text-white' },
+        { label: 'Discount given', value: formatMoney(discount), cls: 'text-black dark:text-white' },
+      ]
+    : [
     { label: 'Original cost', value: formatMoney(cost), cls: 'text-black dark:text-white' },
     { label: 'Sale', value: formatMoney(total), cls: 'text-black dark:text-white' },
     { label: 'Profit', value: formatMoney(profit), cls: tone },
     { label: 'Margin', value: `${margin.toFixed(1)}%`, cls: tone },
-  ];
+      ];
 
   const columns: TableColumn<Sale>[] = [
     {
@@ -79,7 +92,7 @@ const SalesList = () => {
         ),
     },
     { name: 'Items', right: true, selector: (s) => s.items.length },
-    { name: 'Sold by', selector: (s) => s.soldBy.name },
+    ...(mine ? [] : [{ name: 'Sold by', selector: (s: Sale) => s.soldBy.name }]),
     {
       name: 'Payment',
       sortable: true,
@@ -100,6 +113,9 @@ const SalesList = () => {
       cell: (s) => (
         <span className="text-right">
           <span className="block font-medium text-black dark:text-white">{formatMoney(s.grandTotal)}</span>
+          {(s.discount ?? 0) > 0 && (
+            <span className="block text-xs text-body">−{formatMoney(s.discount!)} discount</span>
+          )}
           {(s.returnedTotal ?? 0) > 0 && (
             <span className="block text-xs text-danger">−{formatMoney(s.returnedTotal!)} returned</span>
           )}
@@ -111,8 +127,12 @@ const SalesList = () => {
   return (
     <>
       <Breadcrumb
-        pageName="Sales & Invoices"
-        subtitle="Every completed sale with its invoice, and the doctor whose prescription it was"
+        pageName={mine ? 'My Sales' : 'Sales & Invoices'}
+        subtitle={
+          mine
+            ? 'The sales you made at the counter, with their invoices'
+            : 'Every completed sale with its invoice, and the doctor whose prescription it was'
+        }
         actions={
           <Link to="/sales/new" className="btn-primary">
             <PlusIcon className="h-4 w-4" /> New sale

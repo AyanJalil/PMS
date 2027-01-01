@@ -2,6 +2,8 @@ import { call, toQuery } from './config';
 import type {
   CreatePurchaseRequestPayload,
   CreateVendorOrderPayload,
+  DispatchLine,
+  SplitRequestPayload,
   DoctorRequestSummary,
   PurchaseRequest,
   PurchaseRequestSource,
@@ -36,6 +38,10 @@ export const createPurchaseRequest = (payload: CreatePurchaseRequestPayload) =>
 export const createVendorOrder = (payload: CreateVendorOrderPayload) =>
   call<PurchaseRequest>('purchase-requests', 'post', payload);
 
+// Admin: each line with its own vendor, one request (or order) per vendor.
+export const createSplitRequests = (payload: SplitRequestPayload) =>
+  call<PurchaseRequest[]>('purchase-requests/split', 'post', payload);
+
 // vendorId: needed to mark it ordered (the vendor it is sent to).
 export const setPurchaseRequestStatus = (id: string, status: PurchaseRequestStatus, vendorId?: string) =>
   call<PurchaseRequest>(`purchase-requests/${id}/status`, 'put', { status, vendorId });
@@ -46,10 +52,16 @@ export const setPurchaseRequestStatus = (id: string, status: PurchaseRequestStat
 // setPurchaseRequestStatus.
 export const receivePurchaseRequest = (
   id: string,
-  body: { prices: { medicineId: string; salePrice: number }[]; updateStock: boolean; paid: boolean; stock: StockInLine[] },
+  // packPrice: box sale price; null = units per box x sale price; left out = unchanged.
+  body: {
+    prices: { medicineId: string; salePrice?: number; packPrice?: number | null }[];
+    updateStock: boolean;
+    paid: boolean;
+    stock: StockInLine[];
+  },
 ) => call<PurchaseRequest>(`purchase-requests/${id}/status`, 'put', { status: 'received', ...body });
 
-// Each bill line received into the stock: quantity, expiry, batch no. (empty: the order number).
+// Each bill line received into the stock: quantity (boxes on a line ordered by the box), expiry, batch no. (empty: the order number).
 export type StockInLine = { medicineId: string; quantity: number; expiryDate: string; batchNo?: string };
 
 // A vendor order received before receiving added stock: put it into the stock once.
@@ -67,5 +79,5 @@ export const getVendorOrder = (id: string) => call<VendorOrder>(`purchase-reques
 export const acceptVendorOrder = (id: string) =>
   call<VendorOrder>(`purchase-requests/${id}/status`, 'put', { status: 'accepted' });
 // Dispatch with the bill: the vendor's price for every line.
-export const dispatchVendorOrder = (id: string, bill: { medicineId: string; unitPrice: number }[]) =>
+export const dispatchVendorOrder = (id: string, bill: DispatchLine[]) =>
   call<VendorOrder>(`purchase-requests/${id}/status`, 'put', { status: 'dispatched', bill });

@@ -24,6 +24,9 @@ const PurchaseRequests = lazyRoute(() => import('./pages/PurchaseRequests/Purcha
 const ShiftClosings = lazyRoute(() => import('./pages/Shifts/ShiftClosings'));
 const Users = lazyRoute(() => import('./pages/Users/Users'));
 const BillSettings = lazyRoute(() => import('./pages/Settings/BillSettings'));
+const Vendors = lazyRoute(() => import('./pages/Vendors/Vendors'));
+const VendorDetails = lazyRoute(() => import('./pages/Vendors/VendorDetails'));
+const VendorMedicines = lazyRoute(() => import('./pages/Vendors/VendorMedicines'));
 const VendorOrders = lazyRoute(() => import('./pages/Vendor/VendorOrders'));
 const VendorOrderDetails = lazyRoute(() => import('./pages/Vendor/VendorOrderDetails'));
 const NotFound = lazyRoute(() => import('./pages/NotFound'));
@@ -82,7 +85,7 @@ function App() {
           {/* Pharmacists start at the POS: the dashboard and sales reports are the admin's. */}
           <Route
             path="/"
-            element={role === 'admin' ? page('Dashboard', <Dashboard />) : <Navigate to="/sales/new" replace />}
+            element={role === 'admin' ? page('Dashboard', <Dashboard />, true) : <Navigate to="/sales/new" replace />}
           />
           <Route path="/medicines" element={page('Medicine Inventory', <Medicines />)} />
           <Route path="/medicines/:id" element={page('Medicine Details', <MedicineDetails />)} />
@@ -100,6 +103,9 @@ function App() {
               <Route path="/purchase-requests/:id" element={page('Purchase Request', <PurchaseRequestDetails />)} />
               <Route path="/sales" element={page('Sales & Invoices', <SalesList />)} />
               <Route path="/medicine-sales" element={page('Medicine Sales', <MedicineSales />)} />
+              <Route path="/vendors" element={page('Vendors', <Vendors />)} />
+              <Route path="/vendors/:id" element={page('Vendor', <VendorDetails />)} />
+              <Route path="/vendor-medicines" element={page('Vendor Medicines', <VendorMedicines />)} />
               <Route path="/users" element={page('User Management', <Users />)} />
               <Route path="/settings/bill" element={page('Bill Settings', <BillSettings />)} />
             </>
@@ -107,7 +113,7 @@ function App() {
           {/* Pharmacists: the sales reports are the admin's; send old links to the POS. */}
           {role !== 'admin' && (
             <>
-              <Route path="/sales" element={<Navigate to="/sales/new" replace />} />
+              <Route path="/sales" element={page('My Sales', <SalesList />)} />
               <Route path="/medicine-sales" element={<Navigate to="/sales/new" replace />} />
             </>
           )}

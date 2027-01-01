@@ -1,6 +1,6 @@
 import Logo from './Logo';
-import { SHIFT, cashSalesOf, nonCashOf } from '../constants';
-import { formatDateTime, formatMoney } from '../utils/common';
+import { COUNTER, SHIFT, cashSalesOf, counterOf, nonCashOf } from '../constants';
+import { formatDateTime, formatMoney, shiftDays } from '../utils/common';
 import type { DrawerSession } from '../types';
 
 // The shift closing record, on screen and printed.
@@ -39,11 +39,13 @@ const ShiftReport = ({ session: s }: { session: DrawerSession }) => (
       </div>
       <div className="text-right text-sm">
         <p className="text-lg font-bold">{SHIFT[s.shift].label}</p>
+        <p className="text-body">{COUNTER[counterOf(s)].label}</p>
         <p className="text-body">{s.openedBy.name}</p>
       </div>
     </div>
 
     <div className="border-b border-stroke py-3 text-sm dark:border-strokedark">
+      <Line label="Shift date" value={shiftDays(s.openedAt, s.closedAt)} />
       <Line label="Started" value={formatDateTime(s.openedAt)} />
       <Line
         label="Closed"
@@ -55,6 +57,15 @@ const ShiftReport = ({ session: s }: { session: DrawerSession }) => (
       />
     </div>
 
+    {counterOf(s) === 'bill' ? (
+      <div className="py-3">
+        <Line label="Bills sent" value={String(s.summary.billsCount ?? 0)} />
+        <Line label="Paid at the cash counter" value={String(s.summary.billsPaid ?? 0)} />
+        <Line label="Still waiting" value={String(s.summary.billsPending ?? 0)} />
+        <Line label="Cancelled" value={String(s.summary.billsCancelled ?? 0)} />
+        <Line label="Bills total" value={formatMoney(s.summary.billsTotal ?? 0)} strong />
+      </div>
+    ) : (
     <div className="py-3">
       <Line label="Opening cash" value={formatMoney(s.openingCash)} />
       <Line
@@ -92,6 +103,7 @@ const ShiftReport = ({ session: s }: { session: DrawerSession }) => (
         </>
       )}
     </div>
+    )}
 
     {s.moves.length > 0 && (
       <div className="border-t border-stroke pt-3 text-xs dark:border-strokedark">

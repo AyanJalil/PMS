@@ -23,7 +23,12 @@ const PurchaseRequestSchema = new Schema(
         strength: String,
         dosageForm: String,
         soldQty: { type: Number, default: 0 }, // sold on the doctor's prescriptions in the period
-        quantity: { type: Number, required: true, min: 1 }, // to buy
+        quantity: { type: Number, required: true, min: 1 }, // to buy, in boxes when packSize is set
+        // Units in each one ordered: the box size when ordered by the box.
+        // Missing (or 1): ordered in units.
+        packSize: Number,
+        // A new medicine's own box size (0: sold in units only).
+        newPackSize: Number,
         // Not in the inventory yet: medicineId is reserved for it, and the
         // medicine is added (with a sale price) when the order is received.
         newMedicine: { type: Boolean, default: false },
@@ -37,7 +42,34 @@ const PurchaseRequestSchema = new Schema(
     source: { type: String, enum: PURCHASE_REQUEST_SOURCES },
     // The supplier it was ordered from (set when marked ordered).
     vendor: { type: userRef },
-    // The vendor's bill, written when dispatching: their price for each line.
+    // A pending request made for one vendor (its medicines' default or
+    // cheapest vendor): the vendor it is sent to unless the admin picks another.
+    plannedVendor: { type: userRef },
+    // The old bill: what the order costs at the inventory's purchase cost,
+    // written when it is sent to the vendor. unitPrice is null on a new
+    // medicine (no cost yet). The vendor starts from it; their bill is below.
+    orderBill: {
+      type: new Schema(
+        {
+          items: [
+            {
+              _id: false,
+              medicineId: { type: Schema.Types.ObjectId, ref: "Medicine" },
+              medicineName: String,
+              quantity: Number, // as ordered: boxes when packSize is set
+              packSize: Number,
+              unitPrice: Number, // per box when packSize is set; null = no price yet
+              amount: Number,
+            },
+          ],
+          total: Number, // of the priced lines
+          at: Date,
+          by: { type: userRef },
+        },
+        { _id: false },
+      ),
+    },
+    // The new bill: the vendor's, written when dispatching: their price for each line.
     bill: {
       type: new Schema(
         {
@@ -46,9 +78,23 @@ const PurchaseRequestSchema = new Schema(
               _id: false,
               medicineId: { type: Schema.Types.ObjectId, ref: "Medicine" },
               medicineName: String,
-              quantity: Number,
-              unitPrice: Number,
+              quantity: Number, // as ordered: boxes when packSize is set
+              packSize: Number,
+              unitPrice: Number, // per box when packSize is set
               amount: Number,
+            },
+          ],
+          // Lines of the order the vendor cannot supply: not on the bill,
+          // not received. reason: theirs, may be empty.
+          rejected: [
+            {
+              _id: false,
+              medicineId: { type: Schema.Types.ObjectId, ref: "Medicine" },
+              medicineName: String,
+              company: String,
+              quantity: Number, // as ordered: boxes when packSize is set
+              packSize: Number,
+              reason: String,
             },
           ],
           total: Number,
@@ -75,6 +121,8 @@ const PurchaseRequestSchema = new Schema(
         purchaseCost: Number,
         oldSalePrice: Number,
         salePrice: Number,
+        oldPackPrice: Number,
+        packPrice: Number,
         stockUpdated: Number, // units already in stock that took the new cost
         added: Boolean, // a new medicine, added to the inventory on receiving
       },
@@ -88,8 +136,10 @@ const PurchaseRequestSchema = new Schema(
         medicineName: String,
         batchNo: String,
         expiryDate: String,
-        quantity: Number,
-        purchaseCost: Number,
+        quantity: Number, // units
+        boxes: Number, // when received by the box: quantity = boxes x packSize
+        packSize: Number,
+        purchaseCost: Number, // per unit
       },
     ],
     stockReceivedAt: Date,

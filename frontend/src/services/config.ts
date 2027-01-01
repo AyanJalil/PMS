@@ -71,7 +71,9 @@ export const call = <T = any>(
     .then(({ data }: any) => data)
     .catch((error: any) => {
       console.error(error?.response?.data, error);
-      if (error?.response?.status == 401) {
+      // A signed-in request refused: the session is over. Not on sign-in
+      // itself (auth = false), where 401 just means a wrong password.
+      if (error?.response?.status == 401 && auth) {
         removeToken();
       }
       return (

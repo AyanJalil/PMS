@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import type { TableColumn } from 'react-data-table-component';
 import {
@@ -23,6 +24,7 @@ const ROLE_TABS: { value: UserRole | ''; label: string }[] = [
   { value: 'doctor', label: 'Doctors' },
   { value: 'pharmacist', label: 'Pharmacists' },
   { value: 'admin', label: 'Admins' },
+  { value: 'vendor', label: 'Vendors' },
 ];
 
 const Users = () => {
@@ -168,6 +170,15 @@ const Users = () => {
         <p className="px-5 pt-3 text-sm text-body">
           {rows.length} user(s) · {counts.active} active
           {counts.disabled > 0 && ` · ${counts.disabled} disabled`}
+          {role === 'vendor' && (
+            <>
+              {' · '}New vendors are added on the{' '}
+              <Link to="/vendors" className="font-medium text-primary hover:underline">
+                Vendors
+              </Link>{' '}
+              page.
+            </>
+          )}
         </p>
         <div className="p-2">
           <GlobalTable

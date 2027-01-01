@@ -2,7 +2,8 @@ import { call, toQuery } from './config';
 import type { CreateReturnPayload, CreateSalePayload, MedicineSalesReport, Sale } from '../types';
 
 export const getSales = (
-  params: { date?: string; from?: string; to?: string; search?: string; doctorId?: string; paymentMethod?: string } = {},
+  // soldBy 'me': the signed-in user's own sales (a pharmacist's My Sales).
+  params: { date?: string; from?: string; to?: string; search?: string; doctorId?: string; paymentMethod?: string; soldBy?: string } = {},
 ) => call<Sale[]>(`sales${toQuery(params)}`, 'get');
 
 export const getMedicineSales = (params: { from: string; to: string; search?: string; company?: string }) =>

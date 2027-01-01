@@ -68,6 +68,7 @@ const DoctorRecords = () => {
           strength: r.strength,
           soldQty: r.quantity,
           stock: r.availableQty,
+          packSize: r.packSize,
         })),
     [data, selected],
   );

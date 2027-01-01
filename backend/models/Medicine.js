@@ -17,6 +17,7 @@ const PriceChangeSchema = new Schema(
     changedBy: String,
     purchaseCost: Number,
     salePrice: Number,
+    packPrice: Number,
   },
   { _id: false },
 );
@@ -30,7 +31,12 @@ const MedicineSchema = new Schema(
     strength: { type: String, default: "", trim: true },
     dosageForm: { type: String, enum: [...DOSAGE_FORMS, ""], default: "" },
     purchaseCost: { type: Number, required: true, min: 0 },
-    salePrice: { type: Number, required: true, min: 0 },
+    salePrice: { type: Number, required: true, min: 0 }, // per unit
+    // Units in one box (pack). 0: sold in units only. Stock is always counted
+    // in units; a box sold takes packSize units.
+    packSize: { type: Number, default: 0, min: 0 },
+    // Sale price of a whole box. null: packSize x salePrice.
+    packPrice: { type: Number, default: null, min: 0 },
     minStock: { type: Number, required: true, min: 0, default: 0 },
     batches: { type: [BatchSchema], default: [] },
     priceHistory: { type: [PriceChangeSchema], default: [] },

@@ -11,6 +11,15 @@ const STAFF_ROLES = [USER_ROLE.ADMIN, USER_ROLE.PHARMACIST];
 // Work shifts: the pharmacist picks one when starting a shift at the POS.
 const SHIFTS = ["morning", "evening"];
 
+// Where the pharmacist sits during a shift. The cash counter has the drawer:
+// it takes payment (and may bill too). The bill counter only makes bills and
+// sends them to the cash counter, where they wait as pending bills. Only one
+// cash counter is open at a time; any number of bill counters.
+const COUNTERS = ["cash", "bill"];
+// A bill from the bill counter: pending until the cash counter is paid for it
+// (it then becomes a sale) or it is cancelled.
+const BILL_STATUS = ["pending", "paid", "cancelled"];
+
 // How a customer paid. Only cash goes into the drawer.
 const PAYMENT_METHODS = ["cash", "card", "easypaisa", "jazzcash", "bank"];
 
@@ -39,4 +48,4 @@ const PURCHASE_REQUEST_SOURCES = ["staff", "doctor"];
 const VENDOR_PAYMENT_STATUS = ["pending", "paid"];
 
 
-module.exports = { USER_ROLE, STAFF_ROLES, SHIFTS, PAYMENT_METHODS, DOSAGE_FORMS, PURCHASE_REQUEST_STATUS, PURCHASE_REQUEST_SOURCES, VENDOR_PAYMENT_STATUS };
+module.exports = { USER_ROLE, STAFF_ROLES, SHIFTS, COUNTERS, BILL_STATUS, PAYMENT_METHODS, DOSAGE_FORMS, PURCHASE_REQUEST_STATUS, PURCHASE_REQUEST_SOURCES, VENDOR_PAYMENT_STATUS };

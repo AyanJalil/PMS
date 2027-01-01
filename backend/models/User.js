@@ -10,6 +10,8 @@ const UserSchema = new mongoose.Schema(
     isActive: { type: Boolean, default: true },
     lastLoginAt: { type: Date, default: null },
     createdBy: { type: String, default: null }, // name of the admin who added the account
+    // Vendors only: the companies (GSK, Abbott…) whose medicines they supply.
+    companies: { type: [String], default: undefined },
   },
   { timestamps: true },
 );

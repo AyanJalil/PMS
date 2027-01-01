@@ -7,12 +7,20 @@ const Sale = require("../models/Sale");
 const StockMovement = require("../models/StockMovement");
 const { appConfig } = require("../configs/app.config");
 const { invoiceNoOf, nextSeq } = require("./counters");
+const { maxDiscountPercent, readDiscount, spreadDiscount } = require("./discount");
 const { today, daysUntil, isExpired } = require("./dates");
 const { conflict, invalid, notFound } = require("./http");
-const { positiveInt, objectId, str } = require("./validate");
+const { objectId, str } = require("./validate");
 const { PAYMENT_METHODS } = require("../constants");
+const { boxPriceOf, hasBox, packText } = require("./pack");
 
 const round2 = (n) => Math.round(n * 100) / 100;
+const wholeOrZero = (v, label) => {
+  if (v === undefined || v === null || v === "") return 0;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0) invalid(`${label} must be a whole number`);
+  return n;
+};
 const costOf = (used) => used.reduce((s, u) => s + u.quantity * (u.purchaseCost ?? 0), 0);
 
 /** A medicine (lean or document) plus its computed stock figures. */
@@ -40,6 +48,9 @@ function withStock(m) {
     nearExpiryQty,
     nearestExpiry,
     isLowStock: availableQty <= doc.minStock,
+    packSize: doc.packSize ?? 0,
+    packPrice: doc.packPrice ?? null,
+    boxPrice: boxPriceOf(doc),
   };
 }
 
@@ -103,14 +114,18 @@ function addToBatch(medicine, input, by, reason) {
  * Inside a transaction a failure rolls everything back; without one, the
  * decrements already made are put back before the error is rethrown.
  */
-async function createSale({ patientId, doctorId, items, by, at, session, cashReceived, paymentMethod, paymentRef }) {
+async function createSale({ patientId, doctorId, items, by, at, session, cashReceived, paymentMethod, paymentRef, discount, discountPercent, bill }) {
   if (!Array.isArray(items) || items.length === 0) invalid("Add at least one medicine");
 
+  // Each line: loose units (quantity) and/or whole boxes (boxes).
   const merged = new Map();
   for (const it of items) {
     const id = objectId(it?.medicineId, "Medicine");
-    const qty = positiveInt(it?.quantity, "Quantity");
-    merged.set(id, (merged.get(id) ?? 0) + qty);
+    const loose = wholeOrZero(it?.quantity, "Quantity");
+    const boxes = wholeOrZero(it?.boxes, "Boxes");
+    if (loose + boxes === 0) invalid("Quantity must be a whole number greater than 0");
+    const prev = merged.get(id) ?? { loose: 0, boxes: 0 };
+    merged.set(id, { loose: prev.loose + loose, boxes: prev.boxes + boxes });
   }
 
   let patient = null;
@@ -130,15 +145,19 @@ async function createSale({ patientId, doctorId, items, by, at, session, cashRec
   const byId = new Map(meds.map((m) => [m._id.toString(), m]));
 
   // Validate everything before touching anything.
-  for (const [id, qty] of merged) {
+  const unitsOf = new Map();
+  for (const [id, want] of merged) {
     const m = byId.get(id);
     if (!m) notFound("Medicine");
+    if (want.boxes && !hasBox(m)) invalid(`${m.name} is not sold by the box`);
+    const qty = want.boxes * (m.packSize ?? 0) + want.loose;
+    unitsOf.set(id, qty);
     const { availableQty } = withStock(m);
     if (qty > availableQty)
       conflict(
         availableQty === 0
           ? `${m.name} is out of stock`
-          : `Only ${availableQty} unit(s) of ${m.name} available, ${qty} requested`,
+          : `Only ${availableQty} unit(s) of ${m.name} available${hasBox(m) ? ` (${packText(availableQty, m.packSize)})` : ""}, ${qty} requested`,
       );
   }
 
@@ -151,14 +170,16 @@ async function createSale({ patientId, doctorId, items, by, at, session, cashRec
     soldBy: userRef(by),
     type: "counter",
     doctor: doctor ? userRef(doctor) : null,
+    ...(bill ? { bill } : {}),
   });
 
   const applied = []; // for undo without a transaction
   try {
     const lines = [];
     const movements = [];
-    for (const [id, qty] of merged) {
+    for (const [id, want] of merged) {
       const m = byId.get(id);
+      const qty = unitsOf.get(id);
       let remaining = qty;
       const used = [];
       const sellable = m.batches
@@ -188,6 +209,8 @@ async function createSale({ patientId, doctorId, items, by, at, session, cashRec
           by: userRef(by),
         });
       }
+      // Boxes at the box price, loose units at the unit price.
+      const box = want.boxes ? { boxes: want.boxes, packSize: m.packSize, boxPrice: boxPriceOf(m) } : {};
       lines.push({
         medicineId: m._id,
         medicineName: m.name,
@@ -197,14 +220,26 @@ async function createSale({ patientId, doctorId, items, by, at, session, cashRec
         dosageForm: m.dosageForm,
         quantity: qty,
         unitPrice: m.salePrice,
-        lineTotal: round2(m.salePrice * qty),
+        ...box,
+        lineTotal: round2(m.salePrice * want.loose + (want.boxes ? want.boxes * box.boxPrice : 0)),
         unitCost: round2(costOf(used) / qty),
         costTotal: round2(costOf(used)),
         batches: used,
       });
     }
-    sale.items = lines;
-    sale.grandTotal = round2(lines.reduce((s, l) => s + l.lineTotal, 0));
+    // A bill discount (within the limit in Bill Settings) is spread over the lines.
+    const subTotal = round2(lines.reduce((s, l) => s + l.lineTotal, 0));
+    const wantsDiscount = [discount, discountPercent].some((v) => v !== undefined && v !== null && v !== "");
+    const off = wantsDiscount
+      ? readDiscount({ discount, discountPercent }, subTotal, await maxDiscountPercent(session))
+      : { amount: 0 };
+    sale.items = spreadDiscount(lines, off.amount);
+    if (off.amount > 0) {
+      sale.subTotal = subTotal;
+      sale.discount = off.amount;
+      if (off.percent != null) sale.discountPercent = off.percent;
+    }
+    sale.grandTotal = round2(sale.items.reduce((s, l) => s + l.lineTotal, 0));
     sale.costTotal = round2(lines.reduce((s, l) => s + l.costTotal, 0));
     const method = str(paymentMethod) || "cash";
     if (!PAYMENT_METHODS.includes(method)) invalid("Choose cash, card, Easypaisa, JazzCash or bank transfer");

@@ -10,6 +10,7 @@ const Patient = require("../models/Patient");
 const StockMovement = require("../models/StockMovement");
 const { nextSeq, pad } = require("../helpers/counters");
 const PurchaseRequest = require("../models/PurchaseRequest");
+const VendorPrice = require("../models/VendorPrice");
 const { createSale, userRef } = require("../helpers/stock");
 const { monthRange } = require("../helpers/doctorRecord");
 
@@ -18,7 +19,20 @@ const USERS = [
   { name: "Sana Pharmacist", email: "pharmacist@pharmacy.com", password: "pharma123", role: "pharmacist" },
   { name: "Dr. Kamran Malik", email: "doctor@pharmacy.com", password: "doctor123", role: "doctor" },
   { name: "Dr. Hina Javed", email: "hina@pharmacy.com", password: "doctor123", role: "doctor" },
-  { name: "Medi Supplies Co.", email: "vendor@pharmacy.com", password: "vendor123", role: "vendor" },
+  { name: "Medi Supplies Co.", email: "vendor@pharmacy.com", password: "vendor123", role: "vendor", companies: ["Abbott", "Getz Pharma", "GSK", "Merck", "Sanofi", "Searle"] },
+  { name: "Zenith Distributors", email: "zenith@pharmacy.com", password: "vendor123", role: "vendor", companies: ["Abbott", "GSK", "Hilton Pharma", "Pfizer", "Reckitt"] },
+];
+
+// Vendor price lists, per unit: [vendorIndex (0 = Medi, 1 = Zenith), medicineIndex, price, isDefault]
+// Both sell GSK and Abbott: Zenith is cheaper on some, and Medi is the
+// default for Brufen whatever the price.
+const VENDOR_PRICES = [
+  [0, 0, 1.6], [1, 0, 1.5],
+  [0, 3, 38], [1, 3, 36.5],
+  [0, 2, 4.1, true], [1, 2, 3.9],
+  [0, 15, 7.5], [1, 15, 7.8],
+  [0, 6, 11], [0, 8, 14],
+  [1, 12, 4.8], [1, 14, 1.1],
 ];
 
 // [name, company, formula, strength, form, cost, price, minStock, [[batchNo, expiresInDays, qty]]]
@@ -93,7 +107,7 @@ async function seedDatabase({ reset = false, log = console.log } = {}) {
   const users = [];
   for (const u of USERS) users.push(await User.create({ ...u, password: await bcrypt.hash(u.password, 10) }));
   // Day-to-day pharmacy work in the sample history is done by the pharmacist.
-  const [, pharmacist, doctor, doctor2, vendor] = users;
+  const [, pharmacist, doctor, doctor2, vendor, vendor2] = users;
   const doctors = [doctor, doctor2];
   const by = { _id: pharmacist._id, name: pharmacist.name };
   const receivedAt = subDays(new Date(), 30);
@@ -176,6 +190,16 @@ async function seedDatabase({ reset = false, log = console.log } = {}) {
     note: "Restock after last month",
     status: "ordered",
     vendor: userRef(vendor),
+    // The old bill sent with it: each line at the medicine's purchase cost.
+    orderBill: {
+      items: poItems.map((l) => {
+        const unitPrice = medicines.find((m) => m._id.equals(l.medicineId)).purchaseCost;
+        return { medicineId: l.medicineId, medicineName: l.medicineName, quantity: l.quantity, unitPrice, amount: Math.round(unitPrice * l.quantity * 100) / 100 };
+      }),
+      total: Math.round(poItems.reduce((s, l) => s + medicines.find((m) => m._id.equals(l.medicineId)).purchaseCost * l.quantity, 0) * 100) / 100,
+      at: at(1, 10),
+      by,
+    },
     createdBy: by,
     history: [
       { status: "pending", at: at(2, 17), by },
@@ -183,8 +207,13 @@ async function seedDatabase({ reset = false, log = console.log } = {}) {
     ],
   });
 
+  const vendorsList = [vendor, vendor2];
+  await VendorPrice.insertMany(
+    VENDOR_PRICES.map(([v, i, price, isDefault]) => ({ vendorId: vendorsList[v]._id, medicineId: medicines[i]._id, price, isDefault: !!isDefault, updatedBy: by })),
+  );
+
   log(`Seeded ${users.length} users, ${medicines.length} medicines, ${patients.length} patients, ${sales.length} sales (${LAST_MONTH_SALES.length} last month on doctors' prescriptions), 1 purchase request.`);
-  log("Sign in: admin@pharmacy.com / admin123 (admin), pharmacist@pharmacy.com / pharma123 (pharmacist), doctor@pharmacy.com / doctor123 (doctor), vendor@pharmacy.com / vendor123 (vendor)");
+  log("Sign in: admin@pharmacy.com / admin123 (admin), pharmacist@pharmacy.com / pharma123 (pharmacist), doctor@pharmacy.com / doctor123 (doctor), vendor@pharmacy.com / vendor123 and zenith@pharmacy.com / vendor123 (vendors)");
 }
 
 module.exports = { seedDatabase };

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import ReactApexChart from 'react-apexcharts';
 import type { ApexOptions } from 'apexcharts';
@@ -17,7 +17,7 @@ import Loader from '../../common/Loader';
 import useStore from '../../store/store';
 import { getDashboardSummary } from '../../services/dashboard';
 import { formatDate, formatMoney, todayISO } from '../../utils/common';
-import type { DashboardSummary, ExpiryAlert } from '../../types';
+import type { DashboardRejected, DashboardSummary, ExpiryAlert } from '../../types';
 
 type Preset = 'today' | 'week' | 'month' | 'quarter' | 'custom';
 
@@ -48,12 +48,31 @@ const rangeText = (from: string, to: string) =>
       ? `${shortDay(from)} – ${formatDate(to)}`
       : `${formatDate(from)} – ${formatDate(to)}`;
 
+// On a large screen the dashboard fits the window: each card's list scrolls
+// inside it. Tables are tighter there.
+const SCROLL = 'max-h-80 overflow-y-auto xl:max-h-none xl:min-h-0 xl:flex-1';
+const TIGHT = 'table-simple [&_td]:py-2 [&_th]:py-2';
+const CARD = 'card flex flex-col xl:min-h-0';
+
+// Height of an element, kept up to date (the chart needs a number).
+const useHeight = <T extends HTMLElement>() => {
+  const ref = useRef<T>(null);
+  const [h, setH] = useState(0);
+  useEffect(() => {
+    if (!ref.current) return;
+    const ro = new ResizeObserver(([e]) => setH(Math.floor(e.contentRect.height)));
+    ro.observe(ref.current);
+    return () => ro.disconnect();
+  });
+  return [ref, h] as const;
+};
+
 const ExpiryTable = ({ rows, expired }: { rows: ExpiryAlert[]; expired?: boolean }) =>
   rows.length === 0 ? (
     <EmptyState text={expired ? 'No expired stock' : 'Nothing expiring soon'} />
   ) : (
-    <div className="max-h-80 overflow-y-auto">
-      <table className="table-simple">
+    <div className={SCROLL}>
+      <table className={TIGHT}>
         <thead className="sticky top-0">
           <tr>
             <th>Medicine</th>
@@ -86,6 +105,66 @@ const ExpiryTable = ({ rows, expired }: { rows: ExpiryAlert[]; expired?: boolean
     </div>
   );
 
+// Admin: medicines vendors rejected on their bills in the period: a bar per
+// vendor (how many they rejected), then each rejected medicine, newest first.
+const RejectedCard = ({ data, periodText, className = '' }: { data: DashboardRejected; periodText: string; className?: string }) => {
+  const most = Math.max(1, ...data.vendors.map((v) => v.items));
+  return (
+    <div className={`${CARD} ${className}`}>
+      <div className="card-header">
+        <h3 className="card-title">Rejected by vendors</h3>
+        <span className={`badge ${data.total ? 'bg-danger/10 text-danger' : 'bg-gray text-body'}`}>{data.total} item(s)</span>
+      </div>
+      {data.total === 0 ? (
+        <EmptyState text={`No medicines rejected · ${periodText}`} />
+      ) : (
+        <div className={SCROLL}>
+          <ul className="flex flex-col gap-2 px-4 py-3" aria-label="Rejected items by vendor">
+            {data.vendors.map((v) => (
+              <li key={v.vendorId ?? v.vendorName} className="text-xs">
+                <div className="mb-1 flex justify-between gap-2">
+                  {v.vendorId ? (
+                    <Link to={`/vendors/${v.vendorId}`} className="truncate font-medium text-black hover:text-primary dark:text-white">
+                      {v.vendorName}
+                    </Link>
+                  ) : (
+                    <span className="truncate font-medium text-black dark:text-white">{v.vendorName}</span>
+                  )}
+                  <span className="shrink-0 tabular-nums text-body">
+                    {v.items} item(s) · {v.orders} order(s)
+                  </span>
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-gray-2 dark:bg-meta-4">
+                  <div className="h-full rounded-full bg-danger/70" style={{ width: `${(v.items / most) * 100}%` }} />
+                </div>
+              </li>
+            ))}
+          </ul>
+          <ul className="border-t border-stroke dark:border-strokedark" aria-label="Rejected medicines">
+            {data.items.map((r) => (
+              <li key={`${r.requestId}-${r.medicineId}`} className="border-b border-stroke px-4 py-2 text-sm last:border-b-0 dark:border-strokedark">
+                <div className="flex justify-between gap-2">
+                  <span className="truncate font-medium text-black dark:text-white">{r.medicineName}</span>
+                  <span className="shrink-0 whitespace-nowrap text-body">{r.packSize ? `${r.quantity} box` : r.quantity}</span>
+                </div>
+                <span className="block truncate text-xs text-body" title={r.reason || undefined}>
+                  {r.reason || 'No reason given'}
+                </span>
+                <span className="block truncate text-xs text-body">
+                  {r.vendorName} ·{' '}
+                  <Link to={`/purchase-requests/${r.requestId}`} className="text-primary hover:underline">
+                    {r.requestNo}
+                  </Link>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const Dashboard = () => {
   const isAdmin = useStore((s) => s.userDetails?.role) === 'admin';
   const navigate = useNavigate();
@@ -95,6 +174,7 @@ const Dashboard = () => {
   const [draft, setDraft] = useState<[string, string]>([from, to]);
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [chartBox, chartH] = useHeight<HTMLDivElement>();
 
   useEffect(() => {
     let alive = true;
@@ -167,7 +247,7 @@ const Dashboard = () => {
       categories: trend.map(bucketLabel),
       axisBorder: { show: false },
       axisTicks: { show: false },
-      labels: { rotate: -45, hideOverlappingLabels: true },
+      labels: { rotate: -45, hideOverlappingLabels: true, trim: true, style: { fontSize: '10px' } },
       tickAmount: trend.length > 16 ? 10 : undefined,
     },
     yaxis: { labels: { formatter: (v) => `Rs ${Math.round(v).toLocaleString()}` } },
@@ -180,8 +260,9 @@ const Dashboard = () => {
   };
 
   return (
-    <>
+    <div className="flex flex-col xl:h-full">
       <Breadcrumb
+        compact
         pageName="Dashboard"
         subtitle={`Sales for ${rangeText(from, to)} · stock and expiry as of today`}
         actions={
@@ -194,7 +275,7 @@ const Dashboard = () => {
                     type="button"
                     aria-pressed={preset === p.key}
                     onClick={() => choose(p.key)}
-                    className={`border-r border-stroke px-3 py-2 text-sm font-medium last:border-r-0 dark:border-strokedark ${
+                    className={`border-r border-stroke px-3 py-1.5 text-sm font-medium last:border-r-0 dark:border-strokedark ${
                       preset === p.key ? 'bg-primary text-white' : 'text-body hover:bg-gray dark:hover:bg-meta-4'
                     }`}
                   >
@@ -207,7 +288,7 @@ const Dashboard = () => {
                   <input
                     type="date"
                     aria-label="From"
-                    className="input w-auto"
+                    className="input w-auto py-1.5"
                     value={draft[0]}
                     max={draft[1] || todayISO()}
                     onChange={(e) => editDraft(0, e.target.value)}
@@ -216,7 +297,7 @@ const Dashboard = () => {
                   <input
                     type="date"
                     aria-label="To"
-                    className="input w-auto"
+                    className="input w-auto py-1.5"
                     value={draft[1]}
                     min={draft[0]}
                     max={todayISO()}
@@ -225,12 +306,12 @@ const Dashboard = () => {
                 </div>
               )}
             </div>
-            <Link to="/sales/new" className="btn-primary">New sale</Link>
+            <Link to="/sales/new" className="btn-primary py-1.5">New sale</Link>
           </>
         }
       />
 
-      <div className={`grid grid-cols-1 gap-4 md:grid-cols-2 ${isAdmin ? 'xl:grid-cols-4' : 'xl:grid-cols-3'} ${loading ? 'opacity-60' : ''}`}>
+      <div className={`grid shrink-0 grid-cols-1 gap-3 md:grid-cols-2 ${isAdmin ? 'xl:grid-cols-4' : 'xl:grid-cols-3'} ${loading ? 'opacity-60' : ''}`}>
         <CardDataStats
           title={salesTitle}
           total={formatMoney(data.salesTotal - (data.returnsTotal ?? 0))}
@@ -240,6 +321,7 @@ const Dashboard = () => {
               : `${data.salesCount} completed sale(s)`
           }
           icon={<BanknotesIcon className="h-6 w-6" />}
+          compact
         />
         <CardDataStats
           title="Medicines in stock"
@@ -247,6 +329,7 @@ const Dashboard = () => {
           hint={`${data.totalUnits.toLocaleString()} units · stock value ${formatMoney(data.stockValue)}`}
           icon={<BeakerIcon className="h-6 w-6" />}
           tone="info"
+          compact
         />
         <CardDataStats
           title="Low stock"
@@ -254,6 +337,7 @@ const Dashboard = () => {
           hint={`${data.outOfStockMedicines} out of stock`}
           icon={<ExclamationTriangleIcon className="h-6 w-6" />}
           tone="warning"
+          compact
         />
         {isAdmin && (
           <CardDataStats
@@ -268,12 +352,14 @@ const Dashboard = () => {
             }
             icon={<ClipboardDocumentListIcon className="h-6 w-6" />}
             tone="danger"
+            compact
           />
         )}
       </div>
 
-      <div className="mt-6 grid grid-cols-1 gap-6 xl:grid-cols-5">
-        <div className="card xl:col-span-3">
+      {/* Two rows share the rest of the screen */}
+      <div className={`mt-3 grid grid-cols-1 gap-3 xl:min-h-0 xl:flex-[6] xl:grid-rows-[minmax(0,1fr)] ${data.rejected ? 'xl:grid-cols-12' : 'xl:grid-cols-5'}`}>
+        <div className={`${CARD} ${data.rejected ? 'xl:col-span-6' : 'xl:col-span-3'}`}>
           <div className="card-header">
             <h3 className="card-title">{oneDay ? `Sales on ${formatDate(to)}` : `Sales · ${rangeText(from, to)}`}</h3>
             <span className="text-sm text-body">{data.salesCount} invoice(s) · {formatMoney(data.salesTotal)}</span>
@@ -287,8 +373,8 @@ const Dashboard = () => {
           {data.sales.length === 0 ? (
             <EmptyState text={oneDay ? 'No sales on this day' : 'No sales in this period'} />
           ) : (
-            <div className="max-h-96 overflow-y-auto">
-              <table className="table-simple">
+            <div className={SCROLL.replace('max-h-80', 'max-h-96')}>
+              <table className={TIGHT}>
                 <thead className="sticky top-0">
                   <tr>
                     <th>Invoice</th>
@@ -305,7 +391,7 @@ const Dashboard = () => {
                       className="cursor-pointer hover:bg-[#F0FDF4] dark:hover:bg-meta-4"
                       onClick={() => navigate(`/invoice/${s.id}`)}
                     >
-                      <td className="font-medium text-primary">{s.invoiceNo}</td>
+                      <td className="whitespace-nowrap font-medium text-primary">{s.invoiceNo}</td>
                       <td>{s.patient?.name ?? <span className="text-bodydark2">Walk-in</span>}</td>
                       <td className="whitespace-nowrap">
                         {oneDay ? format(parseISO(s.createdAt), 'hh:mm a') : format(parseISO(s.createdAt), 'dd MMM, hh:mm a')}
@@ -317,7 +403,7 @@ const Dashboard = () => {
                           <span className="badge bg-gray text-body">Counter</span>
                         )}
                       </td>
-                      <td className="text-right font-medium text-black dark:text-white">{formatMoney(s.grandTotal)}</td>
+                      <td className="whitespace-nowrap text-right font-medium text-black dark:text-white">{formatMoney(s.grandTotal)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -326,23 +412,24 @@ const Dashboard = () => {
           )}
         </div>
 
-        <div className="card xl:col-span-2">
+        <div className={`${CARD} ${data.rejected ? 'xl:col-span-3' : 'xl:col-span-2'}`}>
           <div className="card-header">
             <h3 className="card-title">{chartTitle}</h3>
           </div>
-          <div className="p-3">
+          <div ref={chartBox} className="h-[300px] px-3 pt-1 xl:h-auto xl:min-h-0 xl:flex-1">
             <ReactApexChart
               type="bar"
-              height={300}
+              height={Math.max(160, chartH || 300)}
               options={chartOptions}
               series={[{ name: 'Sales', data: trend.map((d) => d.total) }]}
             />
           </div>
         </div>
+        {data.rejected && <RejectedCard data={data.rejected} periodText={rangeText(from, to)} className="xl:col-span-3" />}
       </div>
 
-      <div className="mt-6 grid grid-cols-1 gap-6 xl:grid-cols-3">
-        <div className="card">
+      <div className="mt-3 grid grid-cols-1 gap-3 xl:min-h-0 xl:flex-[5] xl:grid-cols-3 xl:grid-rows-[minmax(0,1fr)]">
+        <div className={CARD}>
           <div className="card-header">
             <h3 className="card-title">Low stock</h3>
             <Link to="/medicines?filter=low" className="text-sm text-primary">View all</Link>
@@ -350,8 +437,8 @@ const Dashboard = () => {
           {data.lowStock.length === 0 ? (
             <EmptyState text="All medicines above minimum level" />
           ) : (
-            <div className="max-h-80 overflow-y-auto">
-              <table className="table-simple">
+            <div className={SCROLL}>
+              <table className={TIGHT}>
                 <thead className="sticky top-0">
                   <tr>
                     <th>Medicine</th>
@@ -379,14 +466,14 @@ const Dashboard = () => {
             </div>
           )}
         </div>
-        <div className="card">
+        <div className={CARD}>
           <div className="card-header">
             <h3 className="card-title">Expired stock</h3>
             <span className="badge bg-danger/10 text-danger">{data.expired.length} batch(es)</span>
           </div>
           <ExpiryTable rows={data.expired} expired />
         </div>
-        <div className="card">
+        <div className={CARD}>
           <div className="card-header">
             <h3 className="card-title">Near expiry</h3>
             <span className="badge bg-warning/15 text-[#B45309]">{data.nearExpiry.length} batch(es)</span>
@@ -394,7 +481,7 @@ const Dashboard = () => {
           <ExpiryTable rows={data.nearExpiry} />
         </div>
       </div>
-    </>
+    </div>
   );
 };
 

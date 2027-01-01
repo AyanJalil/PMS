@@ -11,7 +11,8 @@ import DispatchBillDialog from './DispatchBillDialog';
 import Loader from '../../common/Loader';
 import { REQUEST_STATUS } from '../../constants';
 import { acceptVendorOrder, getVendorOrder } from '../../services/purchaseRequests';
-import { formatDateTime, formatMoney } from '../../utils/common';
+import { byBox, formatDateTime, orderQtyText, orderUnits } from '../../utils/common';
+import { BillCells, BillHeads, BillTotals, billColumns } from '../../components/BillCompare';
 import type { VendorOrder } from '../../types';
 
 // Vendor portal: one order, printable. Accept it, then dispatch it with a bill.
@@ -51,13 +52,12 @@ const VendorOrderDetails = () => {
     const full = await getVendorOrder(order.id);
     setOrder(full.success ? full.data : res.data);
   };
-  const billLine = new Map((order.bill?.items ?? []).map((l) => [l.medicineId, l]));
 
   const groups = order.items.reduce<Record<string, VendorOrder['items']>>((g, l) => {
     (g[l.company] ??= []).push(l);
     return g;
   }, {});
-  const units = order.items.reduce((n, l) => n + l.quantity, 0);
+  const units = order.items.reduce((n, l) => n + orderUnits(l), 0);
 
   return (
     <>
@@ -115,15 +115,14 @@ const VendorOrderDetails = () => {
                 <th className="py-2">Medicine</th>
                 <th className="py-2">Formula</th>
                 <th className="py-2 whitespace-nowrap pl-4 text-right">Quantity</th>
-                {order.bill && <th className="py-2 whitespace-nowrap pl-4 text-right">Price</th>}
-                {order.bill && <th className="py-2 whitespace-nowrap pl-4 text-right">Amount</th>}
+                <BillHeads orderBill={order.orderBill} bill={order.bill} />
               </tr>
             </thead>
             <tbody>
               {Object.entries(groups).map(([company, lines]) => (
                 <Fragment key={company}>
                   <tr className="bg-gray-2 dark:bg-meta-4">
-                    <td colSpan={order.bill ? 5 : 3} className="px-2 py-2 text-xs font-semibold uppercase text-black dark:text-white">
+                    <td colSpan={3 + billColumns(order)} className="px-2 py-2 text-xs font-semibold uppercase text-black dark:text-white">
                       {company} · {lines.length} item(s)
                     </td>
                   </tr>
@@ -134,13 +133,11 @@ const VendorOrderDetails = () => {
                         {l.newMedicine && <span className="badge ml-2 bg-meta-5/15 text-meta-5">New item</span>}
                       </td>
                       <td className="py-2.5 text-body">{l.formula}</td>
-                      <td className="py-2.5 whitespace-nowrap pl-4 text-right font-medium text-black dark:text-white">{l.quantity}</td>
-                      {order.bill && <td className="py-2.5 whitespace-nowrap pl-4 text-right">{formatMoney(billLine.get(l.medicineId)?.unitPrice ?? 0)}</td>}
-                      {order.bill && (
-                        <td className="py-2.5 whitespace-nowrap pl-4 text-right font-medium text-black dark:text-white">
-                          {formatMoney(billLine.get(l.medicineId)?.amount ?? 0)}
-                        </td>
-                      )}
+                      <td className="py-2.5 whitespace-nowrap pl-4 text-right font-medium text-black dark:text-white">
+                        {orderQtyText(l)}
+                        {byBox(l) && <span className="block text-xs font-normal text-body">of {l.packSize} · {orderUnits(l)} units</span>}
+                      </td>
+                      <BillCells medicineId={l.medicineId} byBox={byBox(l)} orderBill={order.orderBill} bill={order.bill} />
                     </tr>
                   ))}
                 </Fragment>
@@ -150,11 +147,7 @@ const VendorOrderDetails = () => {
           <p className="mt-4 text-right text-sm text-body">
             {order.items.length} medicine(s) · <span className="font-semibold text-black dark:text-white">{units} units</span>
           </p>
-          {order.bill && (
-            <p className="mt-2 border-t border-stroke pt-3 text-right text-lg font-bold text-black dark:border-strokedark dark:text-white">
-              Bill total {formatMoney(order.bill.total)}
-            </p>
-          )}
+          <BillTotals orderBill={order.orderBill} bill={order.bill} forVendor />
         </div>
 
         <div className="no-print flex flex-col gap-6">

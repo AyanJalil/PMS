@@ -215,6 +215,7 @@ async function runChecks(base) {
   ok((await call(`purchase-requests/${pr1.data.id}/status`, "PUT", { status: "dispatched", bill: billIn }, vendorTok)).status === 409, "cannot dispatch twice");
   ok((await call(`purchase-requests?vendorId=${vendorUser.id}`, "GET", null, admin)).data.length === 2, "admin filters requests by vendor");
   ok((await call(`purchase-requests/${pr1.data.id}`, "GET", null, doc2)).data.bill === undefined, "doctor does not see the vendor's bill");
+  ok(ord.data.orderBill?.items.length === pr1.data.items.length && ord.data.orderBill.items.every((l) => l.unitPrice > 0) && (await call(`purchase-requests/${pr1.data.id}`, "GET", null, doc2)).data.orderBill === undefined, "old bill written when a doctor's request is ordered; the doctor does not see it");
   // Receiving: the bill's prices become the purchase cost; payment paid or pending.
   const rxMed = pr1.data.items[0].medicineId;
   const medBefore = (await call(`medicines/${rxMed}`, "GET", null, admin)).data;
@@ -329,7 +330,19 @@ async function runChecks(base) {
   ok(r1b.success && r1b.data.returns.length === 1 && (await stock(flagyl.id)) === beforeRet + 3, "duplicate return submit recorded once, stock +3");
   const line = r1.data.items[0];
   ok(line.returnedQty === 3 && r1.data.returnedTotal === Math.round(3 * line.unitPrice * 100) / 100 && r1.data.returns[0].refund === r1.data.returnedTotal, "refund is the price on the invoice");
-  ok(r1.data.netTotal === Math.round((rs.grandTotal - r1.data.returnedTotal) * 100) / 100 && r1.data.profit === Math.round((r1.data.netTotal - (r1.data.costTotal - r1.data.returnedCost)) * 100) / 100, "invoice profit counts only what was kept");
+  const r1a = (await call(`sales/${rs.id}`, "GET", null, admin)).data;
+  ok(r1a.netTotal === Math.round((rs.grandTotal - r1a.returnedTotal) * 100) / 100 && r1a.profit === Math.round((r1a.netTotal - (r1a.costTotal - r1a.returnedCost)) * 100) / 100, "invoice profit counts only what was kept");
+  // A pharmacist sees what was sold and paid, never the cost or profit.
+  const noCost = (x) => x.profit === undefined && x.costTotal === undefined && x.returnedCost === undefined && x.items.every((l) => l.unitCost === undefined && l.costTotal === undefined && l.profit === undefined && (l.batches ?? []).every((b) => b.purchaseCost === undefined)) && x.returns.every((r) => r.cost === undefined && r.items.every((i) => i.cost === undefined));
+  ok(noCost(r1.data) && noCost((await call(`sales/${rs.id}`, "GET", null, pharma)).data) && r1.data.netTotal === r1a.netTotal, "pharmacist: invoices and returns without cost or profit");
+  ok(r1a.costTotal > 0 && r1a.items[0].unitCost > 0, "admin still gets cost and profit");
+  // My Sales: soldBy=me is the signed-in user's own sales.
+  const mine = (await call("sales?soldBy=me", "GET", null, pharma)).data;
+  const everyone = (await call("sales", "GET", null, admin)).data;
+  const pharmaId = (await call("auth/me", "GET", null, pharma)).data.id;
+  ok(mine.length > 0 && mine.every((x) => x.soldBy.id === pharmaId) && mine.length === everyone.filter((x) => x.soldBy.id === pharmaId).length && mine.every(noCost), `pharmacist: My Sales lists only their own sales (${mine.length} of ${everyone.length})`);
+  ok((await call("sales?soldBy=me", "GET", null, admin)).data.every((x) => x.soldBy.id !== pharmaId), "soldBy=me is whoever asks");
+  ok((await call("sales?soldBy=nope", "GET", null, admin)).status === 422, "soldBy must be me or a user id");
   ok((await call(`sales/${rs.id}/returns`, "POST", { items: [{ medicineId: flagyl.id, quantity: 2 }], clientRequestId: "ret2" }, pharma)).status === 409, "cannot return more than is left on the invoice");
   ok((await call(`sales/${rs.id}/returns`, "POST", { items: [{ medicineId: ventolin.id, quantity: 1 }], clientRequestId: "ret3" }, pharma)).status === 422, "medicine not on the invoice rejected");
   ok((await call(`sales/${rs.id}/returns`, "POST", { items: [{ medicineId: flagyl.id, quantity: 1 }], clientRequestId: "ret4" }, doc)).status === 403, "doctor cannot record returns");
@@ -389,8 +402,19 @@ async function runChecks(base) {
 
   const users = (await call("users", "GET", null, admin)).data;
 
-  ok(users.length === 5 && users.every((u) => u.password === undefined), "admin lists users, no password hashes");
+  ok(users.length === 6 && users.every((u) => u.password === undefined), "admin lists users, no password hashes");
   ok((await call("users?role=doctor", "GET", null, admin)).data.length === 2, "filter users by role");
+  // Vendors list: each vendor with their orders, matching the purchase requests.
+  const vendorsList = await call("users/vendors", "GET", null, admin);
+  const vRow = vendorsList.data.find((v) => v.id === vendorUser.id);
+  const vPrs = (await call(`purchase-requests?vendorId=${vendorUser.id}`, "GET", null, admin)).data.filter((p) => p.status !== "cancelled");
+  const vGot = vPrs.filter((p) => p.status === "received");
+  const r2 = (n) => Math.round(n * 100) / 100;
+  ok(vendorsList.status === 200 && vendorsList.data.every((v) => v.role === "vendor" && v.password === undefined), "vendors list has only vendors, no password hashes");
+  ok(vRow && vRow.orders === vPrs.length && vRow.received === vGot.length && vRow.open === vPrs.filter((p) => ["ordered", "accepted", "dispatched"].includes(p.status)).length, `vendor order counts match their orders (${vRow?.orders})`);
+  ok(vRow && vRow.billed === r2(vGot.reduce((t, p) => t + (p.bill?.total ?? 0), 0)) && vRow.unpaid === r2(vGot.filter((p) => p.payment?.status !== "paid").reduce((t, p) => t + (p.bill?.total ?? 0), 0)), `vendor billed and unpaid match (${vRow?.billed} / ${vRow?.unpaid})`);
+  ok((await call("users/vendors?search=zzzz", "GET", null, admin)).data.length === 0, "vendors search");
+  ok((await call("users/vendors", "GET", null, pharma)).status === 403, "pharmacist cannot list vendors");
   ok((await call("users", "POST", { name: "X", email: "doctor@pharmacy.com", role: "doctor", password: "secret1" }, admin)).status === 409, "duplicate email rejected");
   ok((await call("users", "POST", { name: "X", email: "x@pharmacy.com", role: "doctor", password: "123" }, admin)).status === 422, "short password rejected");
   ok((await call("users", "POST", { name: "X", email: "x@pharmacy.com", role: "boss", password: "secret1" }, admin)).status === 422, "unknown role rejected");
@@ -399,10 +423,11 @@ async function runChecks(base) {
   let newTok = await login("new@pharmacy.com", "secret1");
   ok((await call("purchase-requests", "GET", null, newTok)).status === 200, "new doctor can sign in");
 
-  await call(`users/${nu.data.id}`, "PUT", { name: "Dr. New", email: "new@pharmacy.com", role: "pharmacist" }, admin);
-  ok((await call("purchase-requests", "GET", null, newTok)).status === 401, "role change signs the user out");
-  newTok = await login("new@pharmacy.com", "secret1");
-  ok((await call("sales", "GET", null, newTok)).status === 200, "after role change the user has pharmacist access");
+  ok((await call(`users/${nu.data.id}`, "PUT", { name: "Dr. New", email: "new@pharmacy.com", role: "pharmacist" }, admin)).status === 422, "a user's role cannot be changed");
+  ok((await call(`users/${nu.data.id}`, "PUT", { name: "Dr. New", email: "other@pharmacy.com" }, admin)).status === 422, "a user's email cannot be changed");
+  const renamed = await call(`users/${nu.data.id}`, "PUT", { name: "Dr. Renamed", email: "NEW@pharmacy.com", role: "doctor" }, admin);
+  ok(renamed.success && renamed.data.name === "Dr. Renamed" && renamed.data.role === "doctor" && renamed.data.email === "new@pharmacy.com", "the name can still be changed (same email and role sent back)");
+  ok((await call("purchase-requests", "GET", null, newTok)).status === 200, "renaming does not sign the user out");
 
   await call(`users/${nu.data.id}/password`, "PUT", { password: "another1" }, admin);
   ok((await call("sales", "GET", null, newTok)).status === 401, "password reset signs the user out");
@@ -415,7 +440,7 @@ async function runChecks(base) {
 
   const me = users.find((u) => u.email === "admin@pharmacy.com");
   ok((await call(`users/${me.id}`, "PUT", { name: me.name, email: me.email, isActive: false }, admin)).status === 422, "admin cannot disable themselves");
-  ok((await call(`users/${me.id}`, "PUT", { name: me.name, email: me.email, role: "doctor" }, admin)).status === 422, "admin cannot change their own role");
+  ok((await call(`users/${me.id}`, "PUT", { name: me.name, email: me.email, role: "doctor" }, admin)).status === 422, "admin cannot change their own role either");
 
   // --- Another pharmacist cannot work, or start a shift, until the open one is closed ---
   await call("drawer/open", "POST", { shift: "evening", openingCash: 500 }, pharma);
@@ -430,6 +455,159 @@ async function runChecks(base) {
   ok((await call("drawer/open", "POST", { shift: "morning", openingCash: 500 }, ali)).success, "the next pharmacist starts their shift after the closing");
   ok((await call("drawer/history?from=2000-01-01&to=2100-01-01", "GET", null, admin)).data.filter((x) => x.status === "closed").length === 3, "every closing is kept as a shift record");
 
+  // --- Bill counter and cash counter: bills wait for the cash counter, which takes the payment ---
+  {
+    const sana = pharma;
+    const stockOf = async (id) => (await call(`medicines/${id}`, "GET", null, admin)).data.availableQty;
+    const bsh = await call("drawer/open", "POST", { shift: "morning", counter: "bill", openingCash: 900 }, sana);
+    ok(bsh.success && bsh.data.counter === "bill" && bsh.data.openingCash === 0, "counters: a bill counter opens next to the cash counter, with no drawer");
+    ok((await call("drawer/open", "POST", { shift: "morning", counter: "bill" }, sana)).status === 409, "counters: one open shift per pharmacist");
+    ok((await call("drawer/open", "POST", { shift: "morning", counter: "till" }, sana)).status === 422, "counters: unknown counter rejected");
+    ok((await call("drawer", "GET", null, sana)).data?.id === bsh.data.id && (await call("drawer", "GET", null, ali)).data?.counter === "cash", "counters: each pharmacist gets their own shift");
+    ok((await call("drawer/open", "GET", null, admin)).data.length === 2, "counters: the open list has the cash and the bill counter");
+    const sold = await call("sales", "POST", { items: [{ medicineId: flagyl.id, quantity: 1 }], clientRequestId: "bc-sale" }, sana);
+    ok(sold.status === 409 && sold.message.includes("bill counter"), `counters: the bill counter cannot take payment: ${sold.message}`);
+    ok((await call("drawer/moves", "POST", { type: "in", amount: 10, clientRequestId: "bc-dm" }, sana)).status === 409, "counters: the bill counter has no cash in / out");
+    ok((await call("sales/" + "x/returns", "POST", { items: [] }, sana)).status === 409, "counters: the bill counter takes no returns");
+    ok((await call("bills", "POST", { items: [{ medicineId: flagyl.id, quantity: 1 }], clientRequestId: "ali-bill" }, ali)).status === 409, "counters: the cash counter does not send bills");
+    ok((await call("bills", "POST", { items: [], clientRequestId: "bc0" }, sana)).status === 422, "bills: an empty bill rejected");
+    ok((await call("bills", "POST", { items: [{ medicineId: flagyl.id, quantity: 99999 }], clientRequestId: "bc1" }, sana)).status === 409, "bills: stock is checked");
+    ok((await call("bills", "POST", { items: [{ medicineId: flagyl.id, quantity: 1 }], discountPercent: 50, clientRequestId: "bc2" }, sana)).status === 422, "bills: the discount limit holds");
+    const before = await stockOf(flagyl.id);
+    const body = { doctorId: (await call("users/doctors", "GET", null, admin)).data[0].id, items: [{ medicineId: flagyl.id, quantity: 2 }], discountPercent: 5, clientRequestId: "bc3" };
+    const b1 = await call("bills", "POST", body, sana);
+    const again = await call("bills", "POST", body, sana);
+    ok(b1.success && /^BILL-\d{4}$/.test(b1.data.billNo) && b1.data.status === "pending" && b1.data.createdBy.name === "Sana Pharmacist" && b1.data.total === Math.round(b1.data.subTotal * 95) / 100 && again.data.id === b1.data.id, `bills: ${b1.data?.billNo} sent for ${b1.data?.total}, once`);
+    ok((await stockOf(flagyl.id)) === before, "bills: a pending bill takes no stock");
+    ok((await call("bills", "GET", null, doc)).status === 403, "bills: doctors cannot see bills");
+    const queue = (await call("bills?status=pending", "GET", null, ali)).data;
+    ok(queue.some((b) => b.id === b1.data.id), "bills: the cash counter sees the pending bill");
+    const pay = await call("sales", "POST", { billId: b1.data.id, doctorId: body.doctorId, items: body.items, discountPercent: 5, paymentMethod: "cash", clientRequestId: "bc-pay1" }, ali);
+    ok(pay.success && pay.data.bill?.billNo === b1.data.billNo && pay.data.bill.by.name === "Sana Pharmacist" && pay.data.soldBy.name === "Ali Pharmacist" && pay.data.grandTotal === b1.data.total, `bills: the cash counter pays it: ${pay.message}`);
+    ok((await stockOf(flagyl.id)) === before - 2, "bills: paying takes the stock");
+    const paid = (await call(`bills/${b1.data.id}`, "GET", null, ali)).data;
+    ok(paid.status === "paid" && paid.invoiceNo === pay.data.invoiceNo && paid.paidBy.name === "Ali Pharmacist", "bills: the bill is paid, with its invoice");
+    ok(!(await call("bills?status=pending", "GET", null, ali)).data.some((b) => b.id === b1.data.id), "bills: a paid bill leaves the queue");
+    const twice = await call("sales", "POST", { billId: b1.data.id, items: body.items, clientRequestId: "bc-pay2" }, ali);
+    ok(twice.status === 409 && twice.message.includes("already paid"), "bills: a bill is paid once");
+    ok((await call("sales?soldBy=me", "GET", null, sana)).data.some((s) => s.id === pay.data.id) && (await call("sales?soldBy=me", "GET", null, ali)).data.some((s) => s.id === pay.data.id), "bills: the sale is in My Sales of both the biller and the cashier");
+    const b2 = (await call("bills", "POST", { items: [{ medicineId: flagyl.id, quantity: 1 }], clientRequestId: "bc4" }, sana)).data;
+    const b3 = (await call("bills", "POST", { items: [{ medicineId: flagyl.id, quantity: 1 }], clientRequestId: "bc5" }, sana)).data;
+    ok((await call(`bills/${b2.id}/cancel`, "POST", {}, doc)).status === 403, "bills: doctors cannot cancel");
+    const cx = await call(`bills/${b2.id}/cancel`, "POST", {}, sana);
+    ok(cx.success && cx.data.status === "cancelled" && (await call(`bills/${b2.id}/cancel`, "POST", {}, ali)).status === 409, "bills: the biller cancels a pending bill, once");
+    ok((await call("sales", "POST", { billId: b2.id, items: [{ medicineId: flagyl.id, quantity: 1 }], clientRequestId: "bc-pay3" }, ali)).status === 409, "bills: a cancelled bill cannot be paid");
+    const mine = (await call("bills?mine=1", "GET", null, sana)).data;
+    ok(mine.length === 3 && mine[0].id === b3.id, "bills: the bill counter lists its own bills, newest first");
+    const bs = (await call("drawer", "GET", null, sana)).data.summary;
+    ok(bs.billsCount === 3 && bs.billsPaid === 1 && bs.billsCancelled === 1 && bs.billsPending === 1 && bs.billsTotal === Math.round((b1.data.total + b3.total) * 100) / 100, "counters: the bill counter shift counts its bills");
+    const bclose = await call("drawer/close", "POST", { note: "End" }, sana);
+    ok(bclose.success && bclose.data.counter === "bill" && bclose.data.countedCash === undefined && bclose.data.summary.billsPending === 1, "counters: a bill counter closes without counting cash");
+    const late = await call("sales", "POST", { billId: b3.id, items: [{ medicineId: flagyl.id, quantity: 1 }], clientRequestId: "bc-pay4" }, ali);
+    ok(late.success && late.data.bill.billNo === b3.billNo, "bills: a bill stays payable after its bill counter closed");
+    const again2 = (await call("drawer/open", "POST", { shift: "evening", counter: "bill" }, sana)).data;
+    const byId = await call("drawer/close", "POST", { id: again2.id }, admin);
+    ok(byId.success && byId.data.id === again2.id && byId.data.closedBy.name === "Pharmacy Admin" && (await call("drawer", "GET", null, ali)).data?.status === "open", "counters: an admin closes a bill counter by id; the cash counter stays open");
+  }
+
+  // --- Boxes: a medicine with a box size is sold, returned, ordered and received by the box ---
+  {
+    const base = { name: "Boxtab", company: "BoxCo", formula: "Boxamol", strength: "500mg", dosageForm: "Tablet", purchaseCost: 4, salePrice: 5, minStock: 0 };
+    ok((await call("medicines", "POST", { ...base, packSize: 1 }, admin)).status === 422, "box: units per box of 1 rejected");
+    ok((await call("medicines", "POST", { ...base, packSize: 10, packPrice: 0 }, admin)).status === 422, "box: box price of 0 rejected");
+    const bx = await call("medicines", "POST", { ...base, packSize: 10, openingBatch: { batchNo: "BX1", expiryDate: "2031-03-31", quantity: 3, unit: "box" } }, admin);
+    ok(bx.success && bx.data.packSize === 10 && bx.data.packPrice === null && bx.data.boxPrice === 50 && bx.data.availableQty === 30, "box: opening stock of 3 boxes is 30 units; box price defaults to 10 x 5");
+    const B = bx.data.id;
+    const up = await call(`medicines/${B}`, "PUT", { ...base, packSize: 10, packPrice: 45 }, admin);
+    ok(up.success && up.data.boxPrice === 45 && up.data.priceHistory.at(-1).packPrice === 45, "box: admin sets a box price of 45");
+    const rcv = await call(`medicines/${B}/receive`, "POST", { batchNo: "BX2", expiryDate: "2031-06-30", quantity: 2, unit: "box", purchaseCost: 40 }, admin);
+    ok(rcv.success && rcv.data.availableQty === 50 && rcv.data.batches.find((b) => b.batchNo === "BX2").purchaseCost === 4, "box: 2 boxes received at 40 a box = 20 units at 4");
+    ok((await call(`medicines/${flagyl.id}/receive`, "POST", { batchNo: "BXF", expiryDate: "2031-06-30", quantity: 2, unit: "box" }, admin)).status === 422, "box: a medicine without a box size cannot be received by the box");
+    ok((await call("sales", "POST", { items: [{ medicineId: flagyl.id, boxes: 1 }], clientRequestId: "bx0" }, admin)).status === 422, "box: a medicine without a box size cannot be sold by the box");
+    const tooMany = await call("sales", "POST", { items: [{ medicineId: B, boxes: 6 }], clientRequestId: "bx1" }, admin);
+    ok(tooMany.status === 409 && tooMany.message.includes("5 box"), `box: cannot sell more boxes than in stock (${tooMany.message})`);
+    ok((await call("sales", "POST", { items: [{ medicineId: B, boxes: 0, quantity: 0 }], clientRequestId: "bx2" }, admin)).status === 422, "box: a line needs boxes or units");
+    const bs = await call("sales", "POST", { items: [{ medicineId: B, boxes: 2, quantity: 3 }], clientRequestId: "bx3" }, admin);
+    const bl = bs.data?.items?.[0];
+    ok(bs.success && bl.quantity === 23 && bl.boxes === 2 && bl.packSize === 10 && bl.boxPrice === 45 && bl.lineTotal === 105 && bs.data.grandTotal === 105, "box: 2 boxes + 3 tablets = 23 units, 2 x 45 + 3 x 5 = 105");
+    ok((await stock(B)) === 27, "box: stock goes down by 23 units");
+    const BR = `sales/${bs.data.id}/returns`;
+    ok((await call(BR, "POST", { items: [{ medicineId: B, boxes: 3 }], clientRequestId: "bxr0" }, admin)).status === 409, "box: cannot return more boxes than sold");
+    ok((await call(BR, "POST", { items: [{ medicineId: B, quantity: 4 }], clientRequestId: "bxr1" }, admin)).status === 409, "box: loose units returned are limited to the loose units sold");
+    const br1 = await call(BR, "POST", { items: [{ medicineId: B, boxes: 1, quantity: 1 }], clientRequestId: "bxr2" }, admin);
+    ok(br1.success && br1.data.returns[0].refund === 50 && br1.data.returns[0].items[0].boxes === 1 && br1.data.items[0].returnedBoxes === 1 && (await stock(B)) === 38, "box: 1 box + 1 tablet back refunds 45 + 5, stock +11");
+    const br2 = await call(BR, "POST", { items: [{ medicineId: B, boxes: 1, quantity: 2 }], clientRequestId: "bxr3" }, admin);
+    ok(br2.success && br2.data.returns[1].refund === 55 && br2.data.netTotal === 0, "box: the rest refunds what is left of the line");
+    // Ordering by the box: the vendor bills per box, the stock gets units at box price / box size.
+    const newBox = { name: "Boxnew", company: "BoxCo", formula: "Newamol", strength: "1g", dosageForm: "Tablet", packSize: 20 };
+    ok((await call("purchase-requests", "POST", { vendorId: vendorUser.id, items: [{ medicineId: flagyl.id, quantity: 1, unit: "box" }], clientRequestId: "bxo0" }, admin)).status === 422, "box: a medicine without a box size cannot be ordered by the box");
+    const bo = await call("purchase-requests", "POST", { vendorId: vendorUser.id, items: [{ medicineId: B, quantity: 5, unit: "box" }, { newMedicine: newBox, quantity: 2, unit: "box" }, { medicineId: flagyl.id, quantity: 10 }], clientRequestId: "bxo1" }, admin);
+    const boNew = bo.data?.items.find((l) => l.newMedicine);
+    ok(bo.success && bo.data.items.find((l) => l.medicineId === B).packSize === 10 && boNew.packSize === 20 && boNew.newPackSize === 20 && !bo.data.items.find((l) => l.medicineId === flagyl.id).packSize, "box: order lines keep the box size they were ordered in");
+    const BP = `purchase-requests/${bo.data.id}/status`;
+    await call(BP, "PUT", { status: "accepted" }, vendorTok);
+    const boV = (await call(`purchase-requests/${bo.data.id}`, "GET", null, vendorTok)).data;
+    ok(boV.items.find((l) => l.medicineId === B).lastPrice === 40, "box: the vendor's last price is per box (10 x 4)");
+    // Old bill: written when the order was sent, at the inventory's cost.
+    const flCost = (await call(`medicines/${flagyl.id}`, "GET", null, admin)).data.purchaseCost;
+    const ob = bo.data.orderBill;
+    const obB = ob?.items.find((l) => l.medicineId === B);
+    ok(ob && obB.unitPrice === 40 && obB.amount === 200 && obB.packSize === 10 && ob.items.find((l) => l.medicineId === boNew.medicineId).unitPrice === null && ob.total === Math.round((200 + 10 * flCost) * 100) / 100, "old bill: every line at the inventory cost (a box at 10 x 4), a new medicine unpriced");
+    ok(boV.orderBill?.total === ob.total, "old bill: the vendor gets it with the order");
+    const stillOld = (await call(`medicines/${B}`, "GET", null, admin)).data;
+    await call(`medicines/${B}`, "PUT", { ...base, packSize: 10, packPrice: 45, purchaseCost: 4.5 }, admin);
+    ok((await call(`purchase-requests/${bo.data.id}`, "GET", null, admin)).data.orderBill.items.find((l) => l.medicineId === B).unitPrice === 40 && (await call(`purchase-requests/${bo.data.id}`, "GET", null, vendorTok)).data.items.find((l) => l.medicineId === B).lastPrice === 40, "old bill: a later cost change does not change the bill already sent");
+    await call(`medicines/${B}`, "PUT", { ...base, packSize: 10, packPrice: 45, purchaseCost: stillOld.purchaseCost }, admin);
+    const flC = (await call(`medicines/${flagyl.id}`, "GET", null, admin)).data.purchaseCost;
+    const bd = await call(BP, "PUT", { status: "dispatched", bill: [{ medicineId: B, unitPrice: 50 }, { medicineId: boNew.medicineId, unitPrice: 60 }, { medicineId: flagyl.id, unitPrice: flC }] }, vendorTok);
+    ok(bd.success && bd.data.bill.total === Math.round((5 * 50 + 2 * 60 + 10 * flC) * 100) / 100 && bd.data.bill.items.find((l) => l.medicineId === B).packSize === 10, "box: the bill is per box");
+    const bStock = [{ medicineId: B, expiryDate: "2031-09-30" }, { medicineId: boNew.medicineId, expiryDate: "2031-09-30", quantity: 1 }, { medicineId: flagyl.id, quantity: 0 }];
+    const noSaleB = await call(BP, "PUT", { status: "received", prices: [{ medicineId: boNew.medicineId, salePrice: 4 }], stock: bStock, paid: true }, admin);
+    ok(noSaleB.status === 422 && noSaleB.message.includes("Boxtab"), "box: a box price of 50 for 10 is a new cost of 5 a unit, so it needs a new sale price");
+    const q0 = await stock(B);
+    const bg = await call(BP, "PUT", { status: "received", prices: [{ medicineId: B, salePrice: 6, packPrice: 55 }, { medicineId: boNew.medicineId, salePrice: 4, packPrice: 70 }], stock: bStock, paid: true }, admin);
+    const bAfter = (await call(`medicines/${B}`, "GET", null, admin)).data;
+    const nAfter = (await call(`medicines/${boNew.medicineId}`, "GET", null, admin)).data;
+    ok(bg.success && bAfter.availableQty === q0 + 50 && bAfter.batches.find((b) => b.batchNo === bo.data.requestNo).purchaseCost === 5, `box: 5 boxes received = 50 units at 5 (${bg.message})`);
+    ok(bAfter.purchaseCost === 5 && bAfter.salePrice === 6 && bAfter.boxPrice === 55 && bg.data.priceUpdates.find((p) => p.medicineId === B).oldPackPrice === 45, "box: receiving updates the unit cost, the sale price and the box price");
+    ok(nAfter.packSize === 20 && nAfter.boxPrice === 70 && nAfter.availableQty === 20 && nAfter.purchaseCost === 3, "box: the new medicine joins with its box size, box price and 1 box (20 units at 3)");
+    const sr = bg.data.stockReceived.find((x) => x.medicineId === B);
+    ok(sr.boxes === 5 && sr.packSize === 10 && sr.quantity === 50 && bg.data.stockReceived.length === 2, "box: the order keeps the boxes received");
+    const nb = await call("purchase-requests", "POST", { vendorId: vendorUser.id, items: [{ newMedicine: { ...newBox, name: "Boxless" }, quantity: 1, unit: "box" }].map((x) => ({ ...x, newMedicine: { ...x.newMedicine, packSize: "" } })), clientRequestId: "bxo2" }, admin);
+    ok(nb.status === 422, "box: a new medicine needs a box size to be ordered by the box");
+
+    // --- Discount on the bill: at most maxDiscountPercent (10% by default), spread over the lines ---
+    const N = nAfter.id;
+    const dItems = [{ medicineId: B, boxes: 2, quantity: 5 }, { medicineId: N, quantity: 10 }]; // 2 x 55 + 5 x 6 = 140, 10 x 4 = 40
+    const rcBefore = (await call("settings/receipt", "GET", null, shiftTok)).data;
+    const setLimit = (v) => call("settings/receipt", "PUT", { ...rcBefore, maxDiscountPercent: v }, admin);
+    ok(rcBefore.maxDiscountPercent === 10, "discount: the limit is 10% by default");
+    ok((await call("sales", "POST", { items: dItems, discountPercent: 10.5, clientRequestId: "dc0" }, admin)).status === 422, "discount: more than 10% rejected");
+    const dOver = await call("sales", "POST", { items: dItems, discount: 18.01, clientRequestId: "dc1" }, admin);
+    ok(dOver.status === 422 && dOver.message.includes("18.00"), `discount: an amount above 10% of the bill rejected (${dOver.message})`);
+    ok((await call("sales", "POST", { items: dItems, discount: -1, clientRequestId: "dc2" }, admin)).status === 422, "discount: a negative discount rejected");
+    const ds = await call("sales", "POST", { items: dItems, discountPercent: 10, cashReceived: 162, clientRequestId: "dc3" }, admin);
+    const dB = ds.data?.items.find((l) => l.medicineId === B);
+    const dN = ds.data?.items.find((l) => l.medicineId === N);
+    ok(ds.success && ds.data.subTotal === 180 && ds.data.discount === 18 && ds.data.discountPercent === 10 && ds.data.grandTotal === 162 && ds.data.payment.change === 0, "discount: 10% of 180 = 18 off, the customer pays 162");
+    ok(dB.grossTotal === 140 && dB.discount === 14 && dB.lineTotal === 126 && dN.grossTotal === 40 && dN.discount === 4 && dN.lineTotal === 36, "discount: spread over the lines by their totals");
+    const DR = `sales/${ds.data.id}/returns`;
+    const dr1 = await call(DR, "POST", { items: [{ medicineId: N, quantity: 5 }, { medicineId: B, boxes: 1 }], clientRequestId: "dcr1" }, admin);
+    ok(dr1.success && dr1.data.returns[0].items.find((r) => r.medicineId === N).amount === 18 && dr1.data.returns[0].items.find((r) => r.medicineId === B).amount === 49.5, "discount: a part return refunds the discounted price (5 x 4 less 10% = 18, a box 55 less 10% = 49.5)");
+    const dr2 = await call(DR, "POST", { items: [{ medicineId: N, quantity: 5 }, { medicineId: B, boxes: 1, quantity: 5 }], clientRequestId: "dcr2" }, admin);
+    ok(dr2.success && dr2.data.returns[1].refund === 94.5 && dr2.data.netTotal === 0, "discount: returning the rest refunds exactly what was paid");
+    const da = await call("sales", "POST", { items: [{ medicineId: B, boxes: 1 }], discount: 5.5, clientRequestId: "dc4" }, admin);
+    ok(da.success && da.data.discount === 5.5 && da.data.discountPercent === undefined && da.data.grandTotal === 49.5, "discount: an amount in Rs up to 10% (5.5 on 55)");
+    const d0 = await call("sales", "POST", { items: [{ medicineId: B, quantity: 1 }], discount: 0, clientRequestId: "dc5" }, admin);
+    ok(d0.success && d0.data.discount === undefined && d0.data.items[0].grossTotal === undefined && d0.data.grandTotal === 6, "discount: 0 saves a plain sale");
+    ok((await setLimit(101)).status === 422, "discount: a limit above 100% rejected");
+    ok((await setLimit(20)).data.maxDiscountPercent === 20, "discount: admin raises the limit to 20%");
+    ok((await call("sales", "POST", { items: [{ medicineId: B, quantity: 10 }], discountPercent: 15, clientRequestId: "dc6" }, admin)).data?.grandTotal === 51, "discount: 15% allowed under a 20% limit");
+    const keep = await call("settings/receipt", "PUT", { ...rcBefore, maxDiscountPercent: undefined }, admin);
+    ok(keep.data.maxDiscountPercent === 20, "discount: saving the bill text without the limit keeps it");
+    await setLimit(10);
+  }
+
   // Bill text: admin edits it, pharmacists read it to print, doctors neither.
   const rc0 = (await call("settings/receipt", "GET", null, shiftTok)).data;
   ok(rc0.name === "Pharmacy" && rc0.showBatch === true && rc0.footer.length > 0, "bill text has defaults");
@@ -440,6 +618,137 @@ async function runChecks(base) {
   const rc1 = await call("settings/receipt", "PUT", { name: " Shifa Pharmacy ", phone: "0300-1234567", footer: "", showBatch: false }, admin);
   const rc2 = (await call("settings/receipt", "GET", null, shiftTok)).data;
   ok(rc1.success && rc2.name === "Shifa Pharmacy" && rc2.phone === "0300-1234567" && rc2.footer === "" && rc2.showBatch === false && rc2.updatedBy.name, "admin saves the bill text, pharmacist sees it");
+
+  // Logo: a small picture saved as a data URL; kept when left out, "" removes it.
+  const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  ok(rc2.logo === "", "logo: none by default");
+  ok((await call("settings/receipt", "PUT", { ...rc2, logo: "data:text/html;base64,PGI+" }, admin)).status === 422, "logo: only a PNG, JPEG or WebP picture");
+  ok((await call("settings/receipt", "PUT", { ...rc2, logo: "data:image/png;base64," + "A".repeat(310 * 1024) }, admin)).status === 422, "logo: too large rejected");
+  ok((await call("settings/receipt", "PUT", { ...rc2, logo: LOGO }, shiftTok)).status === 403, "logo: pharmacist cannot change it");
+  ok((await call("settings/receipt", "PUT", { ...rc2, logo: LOGO }, admin)).data?.logo === LOGO && (await call("settings/receipt", "GET", null, shiftTok)).data.logo === LOGO, "logo: admin saves it, pharmacist gets it to print");
+  ok((await call("settings/receipt", "PUT", { ...rc2, logo: undefined, phone: "0300-7654321" }, admin)).data.logo === LOGO, "logo: kept when left out");
+  ok((await call("settings/receipt", "PUT", { ...rc2, logo: "" }, admin)).data.logo === "", "logo: \"\" removes it");
+
+  // Layout: rows of fields (two small ones side by side) and the table's columns.
+  ok(rc2.layout.rows[2].join() === "invoiceNo,date" && rc2.layout.columns.join() === "sn,item,qty,price,amount", "layout: the default rows and columns");
+  const lay = await call("settings/receipt", "PUT", { ...rc2, logo: undefined, layout: { rows: [["shop"], ["date", "invoiceNo"], ["time"], ["items"], ["totals"]], columns: ["item", "qty", "amount"] } }, admin);
+  ok(lay.success && lay.data.layout.rows[1].join() === "date,invoiceNo" && lay.data.layout.rows.length === 5 && lay.data.layout.columns.join() === "item,qty,amount", "layout: Date before Bill No, some fields and columns left off");
+  ok((await call("settings/receipt", "GET", null, shiftTok)).data.layout.rows[1][0] === "date", "layout: the pharmacist prints with it");
+  const fixd = (await call("settings/receipt", "PUT", { ...rc2, logo: undefined, layout: { rows: [["shop", "date"], ["date"], ["bogus"], ["time", "cashier", "doctor"]], columns: ["qty"] } }, admin)).data.layout;
+  ok(JSON.stringify(fixd.rows) === JSON.stringify([["shop"], ["date"], ["time", "cashier"], ["doctor"], ["items"], ["totals"]]) && fixd.columns.join() === "item,qty,amount", "layout: wide blocks alone, two a row, repeats and unknowns dropped, items, totals, Item and Amt always kept");
+  ok((await call("settings/receipt", "PUT", { ...rc2, logo: undefined, layout: "x" }, admin)).status === 422, "layout: not a layout rejected");
+  ok((await call("settings/receipt", "PUT", { ...rc2, logo: undefined, layout: undefined, phone: "1" }, admin)).data.layout.rows[0][0] === "shop", "layout: kept when left out");
+
+  // Vendors: companies, price lists, the default, and requests split by vendor.
+  {
+    const allMeds = (await call("medicines", "GET", null, admin)).data;
+    const med = (name) => allMeds.find((m) => m.name === name);
+    const vlist = (await call("users/vendors", "GET", null, admin)).data;
+    const medi = vlist.find((v) => v.name === "Medi Supplies Co.");
+    const zen = vlist.find((v) => v.name === "Zenith Distributors");
+    ok(medi.companies.includes("GSK") && zen.companies.includes("Pfizer"), "vendors: each lists the companies they supply");
+    const vm = async (q = "") => (await call(`vendors/medicines${q}`, "GET", null, admin)).data;
+    const rowOf = (rows, name) => rows.find((r) => r.medicine.name === name);
+    let rows = await vm();
+    ok(rowOf(rows, "Panadol").chosen.vendorId === zen.id && rowOf(rows, "Panadol").chosen.reason === "lowest" && rowOf(rows, "Panadol").lowest === 1.5, "vendors: the lowest price wins (Panadol: Zenith 1.5 over Medi 1.6)");
+    ok(rowOf(rows, "Brufen").chosen.vendorId === medi.id && rowOf(rows, "Brufen").chosen.reason === "default", "vendors: the default wins over a lower price (Brufen: Medi)");
+    ok(rowOf(rows, "Softin").chosen.vendorId === zen.id && rowOf(rows, "Softin").chosen.reason === "company" && rowOf(rows, "Softin").options.length === 1, "vendors: with no price, the vendor who supplies the company (Softin: Zenith)");
+    ok(rowOf(rows, "Ventolin Inhaler").options.length === 2 && rowOf(rows, "Ventolin Inhaler").chosen.vendorId === medi.id, "vendors: two vendors of GSK with no price: the first by name");
+    ok((await vm(`?vendorId=${zen.id}`)).every((r) => r.options.some((o) => o.vendorId === zen.id)) && !rowOf(await vm(`?vendorId=${zen.id}`), "Risek"), "vendors: one vendor's medicines only");
+    ok((await vm("?company=Abbott")).length === 2 && (await vm("?formula=Paracetamol")).length === 2 && rowOf(await vm("?search=panad"), "Panadol Extra"), "vendors: by company, formula or search");
+    // Prices and the default.
+    ok((await call(`vendors/${zen.id}/prices`, "PUT", { prices: [{ medicineId: med("Ventolin Inhaler").id, price: 0 }] }, admin)).status === 422, "vendors: a price must be more than 0");
+    ok((await call(`vendors/${zen.id}/prices`, "PUT", { prices: [{ medicineId: med("Ventolin Inhaler").id, price: 300 }] }, admin)).success && rowOf(await vm(), "Ventolin Inhaler").chosen.vendorId === zen.id, "vendors: a price entered makes that vendor the cheapest");
+    await call(`vendors/${zen.id}/prices`, "PUT", { prices: [{ medicineId: med("Ventolin Inhaler").id, price: null }] }, admin);
+    ok(rowOf(await vm(), "Ventolin Inhaler").options.every((o) => o.price === null), "vendors: null clears a price");
+    ok((await call(`vendors/${medi.id}/default`, "PUT", { medicineId: med("Panadol").id, isDefault: true }, admin)).success && rowOf(await vm(), "Panadol").chosen.vendorId === medi.id, "vendors: marking a default picks it");
+    await call(`vendors/${zen.id}/default`, "PUT", { medicineId: med("Panadol").id, isDefault: true }, admin);
+    rows = await vm();
+    ok(rowOf(rows, "Panadol").options.filter((o) => o.isDefault).length === 1 && rowOf(rows, "Panadol").chosen.vendorId === zen.id, "vendors: one default per medicine");
+    await call(`vendors/${zen.id}/default`, "PUT", { medicineId: med("Panadol").id, isDefault: false }, admin);
+    ok(rowOf(await vm(), "Panadol").chosen.reason === "lowest", "vendors: unmarking goes back to the lowest price");
+    const co = await call(`vendors/${zen.id}/companies`, "PUT", { companies: ["Pfizer", " pfizer ", "Searle", ""] }, admin);
+    ok(co.success && co.data.companies.join() === "Pfizer,Searle", "vendors: companies saved, repeats and blanks dropped");
+    ok(rowOf(await vm(), "Ceftriaxone").options.length === 2 && !rowOf(await vm(), "Softin").options.length, "vendors: the companies decide who supplies what");
+    await call(`vendors/${zen.id}/companies`, "PUT", { companies: zen.companies }, admin);
+    ok((await call("vendors/medicines", "GET", null, pharma)).status === 403 && (await call(`vendors/${zen.id}/companies`, "PUT", { companies: [] }, doc)).status === 403, "vendors: admin only");
+    const opt = (await call(`vendors/options?medicineIds=${med("Panadol").id},${med("Brufen").id}&companies=Pfizer,Nobody`, "GET", null, admin)).data;
+    ok(opt.medicines[med("Panadol").id].chosen.vendorId === zen.id && opt.medicines[med("Brufen").id].chosen.vendorId === medi.id && opt.companies.Pfizer.chosen.vendorId === zen.id && opt.companies.Nobody.chosen.vendorId === null && opt.vendors.length === 2, "vendors: options for a new request, new medicines by company");
+
+    // From a doctor's sales: one pending request per vendor; a line with no vendor makes its own.
+    const drId = (await call("users/doctors", "GET", null, admin)).data[0].id;
+    const splitBody = {
+      doctorId: drId, from: "2026-01-01", to: "2026-01-31", note: "split",
+      items: [
+        { medicineId: med("Panadol").id, quantity: 10, vendorId: zen.id },
+        { medicineId: med("Brufen").id, quantity: 5, vendorId: medi.id },
+        { medicineId: med("Disprin").id, quantity: 7, vendorId: zen.id },
+        { medicineId: med("Calpol").id, quantity: 2 },
+      ],
+      clientRequestId: "split-1",
+    };
+    const sp = await call("purchase-requests/split", "POST", splitBody, admin);
+    ok(sp.success && sp.data.length === 3 && sp.data.every((p) => p.status === "pending" && p.doctor), `split: 3 pending requests (${sp.message})`);
+    const zReq = sp.data.find((p) => p.plannedVendor?.name === zen.name);
+    ok(zReq.items.length === 2 && sp.data.find((p) => p.plannedVendor?.name === medi.name).items.length === 1 && sp.data.find((p) => !p.plannedVendor).items[0].medicineName === "Calpol", "split: each vendor gets its medicines, the rest on one without a vendor");
+    const sp2 = await call("purchase-requests/split", "POST", splitBody, admin);
+    ok(sp2.data.map((p) => p.id).join() === sp.data.map((p) => p.id).join(), "split: a retry returns the same requests");
+    ok((await call("purchase-requests/split", "POST", { ...splitBody, clientRequestId: "split-2", items: [splitBody.items[0], { ...splitBody.items[0], vendorId: medi.id }] }, admin)).status === 422, "split: the same medicine cannot go to two vendors");
+    const sent = await call(`purchase-requests/${zReq.id}/status`, "PUT", { status: "ordered" }, admin);
+    ok(sent.success && sent.data.vendor.name === zen.name, "split: sending it goes to its planned vendor");
+    ok((await call(`purchase-requests/${zReq.id}`, "GET", null, doc)).status !== 200 || (await call(`purchase-requests/${zReq.id}`, "GET", null, doc)).data.plannedVendor === undefined, "split: a doctor does not see the planned vendor");
+    // By hand: an order straight to each vendor.
+    const man = await call("purchase-requests/split", "POST", {
+      items: [
+        { medicineId: med("Ponstan").id, quantity: 3, vendorId: zen.id },
+        { newMedicine: { name: "Zyrtec", company: "GSK", formula: "Cetirizine" }, quantity: 4, vendorId: medi.id },
+      ],
+      clientRequestId: "split-3",
+    }, admin);
+    ok(man.success && man.data.length === 2 && man.data.every((p) => p.status === "ordered" && p.orderBill) && man.data.map((p) => p.vendor.name).sort().join() === [medi.name, zen.name].sort().join(), `split: by hand, one order sent to each vendor (${man.message})`);
+    ok((await call("purchase-requests/split", "POST", { items: [{ medicineId: med("Ponstan").id, quantity: 3 }] }, admin)).status === 422, "split: by hand every medicine needs a vendor");
+    ok((await call("purchase-requests/split", "POST", splitBody, doc)).status === 403, "split: admin only");
+    // Receiving an order: the vendor's bill becomes their price.
+    const zTok = await login("zenith@pharmacy.com", "vendor123");
+    const zo = man.data.find((p) => p.vendor.name === zen.name);
+    await call(`purchase-requests/${zo.id}/status`, "PUT", { status: "accepted" }, zTok);
+    await call(`purchase-requests/${zo.id}/status`, "PUT", { status: "dispatched", bill: [{ medicineId: med("Ponstan").id, unitPrice: 4.5 }] }, zTok);
+    const zr = await call(`purchase-requests/${zo.id}/status`, "PUT", { status: "received", prices: [{ medicineId: med("Ponstan").id, salePrice: 7.5 }], stock: [{ medicineId: med("Ponstan").id, expiryDate: "2030-01-31" }], paid: true }, admin);
+    const ponstan = rowOf(await vm(), "Ponstan").options.find((o) => o.vendorId === zen.id);
+    ok(zr.success && ponstan.price === 4.5, `receiving: the bill's price becomes the vendor's price (${ponstan.price})`);
+
+    // A vendor can reject medicines they cannot supply: left off the bill and not received.
+    {
+      const ro = await call("purchase-requests", "POST", {
+        vendorId: zen.id,
+        items: [{ medicineId: med("Ponstan").id, quantity: 2 }, { medicineId: med("Panadol").id, quantity: 3 }, { newMedicine: { name: "Claritek", company: "Abbott", formula: "Clarithromycin" }, quantity: 4 }],
+        clientRequestId: "reject-1",
+      }, admin);
+      const RP = `purchase-requests/${ro.data.id}/status`;
+      const newId = ro.data.items.find((l) => l.newMedicine).medicineId;
+      await call(RP, "PUT", { status: "accepted" }, zTok);
+      const pon = { medicineId: med("Ponstan").id, unitPrice: 4.5 };
+      ok((await call(RP, "PUT", { status: "dispatched", bill: ro.data.items.map((l) => ({ medicineId: l.medicineId, rejected: true })) }, zTok)).status === 422, "reject: at least one medicine stays on the bill");
+      ok((await call(RP, "PUT", { status: "dispatched", bill: [pon, { medicineId: med("Panadol").id, rejected: true, reason: "x".repeat(121) }, { medicineId: newId, rejected: true }] }, zTok)).status === 422, "reject: the reason is at most 120 characters");
+      const rd = await call(RP, "PUT", { status: "dispatched", bill: [pon, { medicineId: med("Panadol").id, rejected: true, reason: " Out of stock " }, { medicineId: newId, rejected: true }] }, zTok);
+      ok(rd.success && rd.data.bill.items.length === 1 && rd.data.bill.total === 9 && rd.data.bill.rejected.length === 2 && rd.data.bill.rejected.find((x) => x.medicineName === med("Panadol").name).reason === "Out of stock" && rd.data.bill.rejected.find((x) => x.medicineName === "Claritek").reason === "" && rd.message.includes("2 medicine(s) rejected"), `reject: two lines rejected, only the rest billed (${rd.message})`);
+      const rdash = (await call("dashboard/summary", "GET", null, admin)).data.rejected;
+      const zv = rdash?.vendors.find((v) => v.vendorName === zen.name);
+      ok(zv && zv.items === 2 && zv.orders === 1 && rdash.items.some((x) => x.requestNo === ro.data.requestNo && x.medicineName === med("Panadol").name && x.reason === "Out of stock"), "reject: the admin dashboard lists what each vendor rejected");
+      ok((await call("dashboard/summary", "GET", null, pharma)).data.rejected === undefined, "reject: not on a pharmacist's dashboard");
+      const rr = await call(RP, "PUT", { status: "received", stock: [{ medicineId: med("Ponstan").id, expiryDate: "2030-01-31" }], paid: true }, admin);
+      ok(rr.success && rr.data.stockReceived.length === 1 && (await call(`medicines/${newId}`, "GET", null, admin)).status === 404, `reject: received without the rejected lines, the new one is not added (${rr.message})`);
+    }
+
+    // A new vendor can be given its companies when it is added.
+    const nv = await call("users", "POST", { name: "New Pharma Traders", email: "newpharma@pharmacy.com", role: "vendor", password: "secret1", companies: ["Searle", " searle ", "Abbott", ""] }, admin);
+    ok(nv.success && nv.data.companies.join() === "Abbott,Searle", "vendors: a new vendor is added with its companies, repeats and blanks dropped");
+    ok((await call("users", "POST", { name: "Bad Vendor", email: "badvendor@pharmacy.com", role: "vendor", password: "secret1", companies: "GSK" }, admin)).status === 422, "vendors: companies of a new vendor must be a list");
+    const np = await call("users", "POST", { name: "Plain Pharmacist", email: "plainph@pharmacy.com", role: "pharmacist", password: "secret1", companies: ["GSK"] }, admin);
+    ok(np.success && np.data.companies === undefined, "vendors: companies are kept only for vendors");
+    await call(`users/${nv.data.id}`, "PUT", { name: nv.data.name, email: nv.data.email, isActive: false }, admin);
+    await call(`users/${np.data.id}`, "PUT", { name: np.data.name, email: np.data.email, isActive: false }, admin);
+  }
 
   await call("auth/logout", "POST", {}, doc2);
   ok((await call("purchase-requests", "GET", null, doc2)).status === 401, "token stops working after logout");

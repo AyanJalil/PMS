@@ -8,7 +8,7 @@ import GlobalTable from '../../components/Tables/GlobalTable';
 import { PaymentStatusBadge, RequestStatusBadge } from '../../components/StatusBadge';
 import useDebounce from '../../hooks/useDebounce';
 import { getVendorOrders } from '../../services/purchaseRequests';
-import { formatDateTime, formatMoney } from '../../utils/common';
+import { formatDateTime, formatMoney, orderUnits } from '../../utils/common';
 import type { PurchaseRequestStatus, VendorOrder } from '../../types';
 
 // Vendor portal: the orders the pharmacy sent to this vendor.
@@ -60,7 +60,7 @@ const VendorOrders = () => {
       selector: (r) => [...new Set(r.items.map((i) => i.company))].join(', '),
     },
     { name: 'Medicines', right: true, selector: (r) => r.items.length },
-    { name: 'Units', right: true, selector: (r) => r.items.reduce((n, i) => n + i.quantity, 0) },
+    { name: 'Units', right: true, selector: (r) => r.items.reduce((n, i) => n + orderUnits(i), 0) },
     {
       name: 'Bill',
       right: true,

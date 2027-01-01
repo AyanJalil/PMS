@@ -6,13 +6,24 @@ const Sale = require("../models/Sale");
 const StockMovement = require("../models/StockMovement");
 const { nextSeq, returnNoOf } = require("./counters");
 const { conflict, invalid, notFound } = require("./http");
-const { objectId, positiveInt, str } = require("./validate");
+const { objectId, str } = require("./validate");
+const { paidShare } = require("./discount");
 
 const round2 = (n) => Math.round(n * 100) / 100;
 const userRef = (u) => ({ _id: u._id ?? u.id, name: u.name });
 
 /** Units of a sale line that can still be returned. */
 const returnable = (l) => l.quantity - (l.returnedQty ?? 0);
+/** Whole boxes of a line not returned yet, and the loose units beside them. */
+const boxesLeft = (l) => (l.boxes ?? 0) - (l.returnedBoxes ?? 0);
+const looseLeft = (l) => returnable(l) - boxesLeft(l) * (l.packSize ?? 0);
+
+const wholeOrZero = (v, label) => {
+  if (v === undefined || v === null || v === "") return 0;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0) invalid(`${label} must be a whole number`);
+  return n;
+};
 
 /**
  * Which batches the returned units go back to: the latest-expiry batch the
@@ -55,18 +66,35 @@ async function createReturn({ saleId, items, reason, by, at, session }) {
   const sale = await Sale.findById(id).session(session).lean();
   if (!sale) notFound("Invoice");
 
-  const wanted = new Map();
+  // quantity: loose units; boxes: whole boxes, on a line sold by the box.
+  const asked = new Map();
   for (const it of items) {
     const mid = objectId(it?.medicineId, "Medicine");
-    const qty = positiveInt(it?.quantity, "Return quantity");
-    wanted.set(mid, (wanted.get(mid) ?? 0) + qty);
+    const loose = wholeOrZero(it?.quantity, "Return quantity");
+    const boxes = wholeOrZero(it?.boxes, "Boxes returned");
+    if (loose + boxes === 0) invalid("Return quantity must be a whole number greater than 0");
+    const prev = asked.get(mid) ?? { loose: 0, boxes: 0 };
+    asked.set(mid, { loose: prev.loose + loose, boxes: prev.boxes + boxes });
   }
-  for (const [mid, qty] of wanted) {
+  const wanted = new Map(); // medicineId -> { qty (units), boxes }
+  for (const [mid, a] of asked) {
     const line = sale.items.find((l) => l.medicineId.toString() === mid);
     if (!line) invalid("That medicine is not on this invoice");
     const left = returnable(line);
     if (left === 0) conflict(`${line.medicineName} was already returned in full`);
+    if (a.boxes > boxesLeft(line))
+      conflict(
+        boxesLeft(line) === 0
+          ? `${line.medicineName} was not sold by the box, or its boxes were already returned`
+          : `Only ${boxesLeft(line)} box(es) of ${line.medicineName} can be returned`,
+      );
+    const qty = a.boxes * (line.packSize ?? 0) + a.loose;
+    if (line.boxes && a.loose > looseLeft(line))
+      conflict(
+        `Only ${looseLeft(line)} loose unit(s) of ${line.medicineName} can be returned; the rest was sold as whole boxes`,
+      );
     if (qty > left) conflict(`Only ${left} unit(s) of ${line.medicineName} can be returned`);
+    wanted.set(mid, { qty, boxes: a.boxes, loose: a.loose });
   }
 
   const meds = await Medicine.find({ _id: { $in: [...wanted.keys()] } }).session(session).lean();
@@ -76,8 +104,9 @@ async function createReturn({ saleId, items, reason, by, at, session }) {
   const returnNo = returnNoOf(await nextSeq("return", session));
   const retItems = [];
   const newItems = sale.items.map((l) => {
-    const qty = wanted.get(l.medicineId.toString());
-    if (!qty) return l;
+    const want = wanted.get(l.medicineId.toString());
+    if (!want) return l;
+    const qty = want.qty;
     const medicine = medById.get(l.medicineId.toString());
     if (!medicine) notFound("Medicine");
     const parts = splitOverBatches(l, qty, medicine);
@@ -85,13 +114,19 @@ async function createReturn({ saleId, items, reason, by, at, session }) {
       parts.reduce((s, p) => s + p.quantity * (p.purchaseCost ?? l.unitCost ?? medicine.purchaseCost ?? 0), 0),
     );
     // A whole-line return refunds exactly what is left of the line total.
+    // Otherwise boxes at the box price, loose units at the unit price, less
+    // the line's share of a bill discount.
+    const left = round2(l.lineTotal - (l.returnedTotal ?? 0));
     const amount =
-      qty === returnable(l) ? round2(l.lineTotal - (l.returnedTotal ?? 0)) : round2(qty * l.unitPrice);
+      qty === returnable(l)
+        ? left
+        : Math.min(left, round2((want.boxes * (l.boxPrice ?? 0) + want.loose * l.unitPrice) * paidShare(l)));
     retItems.push({
       medicineId: l.medicineId,
       medicineName: l.medicineName,
       strength: l.strength,
       quantity: qty,
+      ...(want.boxes ? { boxes: want.boxes } : {}),
       unitPrice: l.unitPrice,
       amount,
       cost,
@@ -105,6 +140,7 @@ async function createReturn({ saleId, items, reason, by, at, session }) {
       ...l,
       batches,
       returnedQty: (l.returnedQty ?? 0) + qty,
+      ...(l.boxes ? { returnedBoxes: (l.returnedBoxes ?? 0) + want.boxes } : {}),
       returnedTotal: round2((l.returnedTotal ?? 0) + amount),
       returnedCost: round2((l.returnedCost ?? 0) + cost),
     };

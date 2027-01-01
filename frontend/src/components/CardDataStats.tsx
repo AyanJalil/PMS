@@ -6,6 +6,7 @@ interface CardDataStatsProps {
   hint?: ReactNode;
   icon: ReactNode;
   tone?: 'primary' | 'warning' | 'danger' | 'info';
+  compact?: boolean; // smaller, for pages that fit the screen
 }
 
 const TONES = {
@@ -15,15 +16,15 @@ const TONES = {
   info: 'bg-meta-5/10 text-meta-5',
 };
 
-const CardDataStats = ({ title, total, hint, icon, tone = 'primary' }: CardDataStatsProps) => (
-  <div className="card p-5">
+const CardDataStats = ({ title, total, hint, icon, tone = 'primary', compact }: CardDataStatsProps) => (
+  <div className={`card ${compact ? 'px-4 py-3' : 'p-5'}`}>
     <div className="flex items-start justify-between gap-3">
-      <div>
-        <p className="text-sm font-medium text-body">{title}</p>
-        <h4 className="mt-2 text-title-md font-bold text-black dark:text-white">{total}</h4>
-        {hint && <p className="mt-1 text-xs text-bodydark2">{hint}</p>}
+      <div className="min-w-0">
+        <p className={`${compact ? 'text-xs' : 'text-sm'} font-medium text-body`}>{title}</p>
+        <h4 className={`${compact ? 'mt-1 text-xl' : 'mt-2 text-title-md'} font-bold text-black dark:text-white`}>{total}</h4>
+        {hint && <p className={`${compact ? 'mt-0.5 truncate' : 'mt-1'} text-xs text-bodydark2`}>{hint}</p>}
       </div>
-      <span className={`flex h-11 w-11 items-center justify-center rounded-full ${TONES[tone]}`}>
+      <span className={`flex shrink-0 items-center justify-center rounded-full ${compact ? 'h-9 w-9 [&>svg]:h-5 [&>svg]:w-5' : 'h-11 w-11'} ${TONES[tone]}`}>
         {icon}
       </span>
     </div>
